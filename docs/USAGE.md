@@ -75,6 +75,7 @@ error records. The process coordinator keeps numerical libraries in workers.
 | MS2 noise | Fixed instrument default: 10,000 for Orbitrap header keyword, otherwise 500 |
 | Ion grouping | On, with the selected catalog |
 | Confirmed DIA | MS1-only extraction; MS1 grouping retained; DDA-style fragment association/seeding disabled |
+| Ion-mobility MS1 | Drift-time/1/K₀ frames and combined IM arrays collapsed to 2D MS1 before noise estimation (`--ion-mobility-policy error` rejects); FAIMS CVs rejected |
 | Auto-tuning / profile centroiding / MS2 seeding | On / centroid profile / on |
 
 Select the revised signal-preserving estimator explicitly:

@@ -45,6 +45,7 @@ class ScanSource:
             include_ms2=config.associate_ms2,
             decode_ms2=config.associate_ms2,
             sum_ms2=config.best_ms2 == "fragment_intensity",
+            ion_mobility_policy=config.ion_mobility_policy,
         )
         self.budget = int(config.scan_cache_mb * 1024**2)
         self._scans = []

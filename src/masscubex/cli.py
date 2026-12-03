@@ -285,6 +285,7 @@ def run_batch(
 # Every processing setting is available through JSON; routine controls also have flags.
 _SETTING_FLAGS = (
     ("dia_policy", "--dia-policy", str),
+    ("ion_mobility_policy", "--ion-mobility-policy", str),
     ("tuning_min_peaks", "--tuning-min-peaks", int),
     ("tuning_max_peaks", "--tuning-max-peaks", int),
     ("tuning_min_gaussian_similarity", "--tuning-min-gaussian-similarity", float),
@@ -345,6 +346,7 @@ _SETTING_FLAGS = (
 )
 _CHOICES = {
     "dia_policy": ("skip", "process", "error"),
+    "ion_mobility_policy": ("collapse", "error"),
     "quant_method": ("peak_height", "peak_area"),
     "noise_mode": ("adaptive", "none"),
     "noise_estimator": ("low_tail", "clipped", "consistency"),
@@ -458,6 +460,8 @@ def _parser():
             help_ = "Primary output measurement: peak_height (default) or peak_area"
         if name == "dia_policy":
             help_ = "Confirmed DIA: process MS1 only (default), skip, or error; unknown modes are reported"
+        if name == "ion_mobility_policy":
+            help_ = "Drift-time/1/K0 MS1: collapse frames to 2D MS1 (default) or error; FAIMS CVs are rejected"
         if name in {"ms2_rt_tolerance", "group_rt_tolerance"}:
             help_ += "; seconds"
         if name == "ms2_max_isolation_width":

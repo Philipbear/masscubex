@@ -62,7 +62,12 @@ def discover_ranges(source, config, scan_source=None):
     with closing(
         scan_source.scans()
         if scan_source is not None
-        else iter_scans(source, assume_centroid=config.assume_centroid, include_ms2=False)
+        else iter_scans(
+            source,
+            assume_centroid=config.assume_centroid,
+            include_ms2=False,
+            ion_mobility_policy=config.ion_mobility_policy,
+        )
     ) as scans:
         for scan in scans:
             if not isinstance(scan, MS2Scan):

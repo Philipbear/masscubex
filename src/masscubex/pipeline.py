@@ -108,7 +108,16 @@ def extract_features(
     """Yield features from a scan iterator without accumulating completed traces."""
     stats = {} if stats is None else stats
     preprocessor = preprocessor or preprocess_ms1
-    stats.update(ms1_scans=0, input_points=0, retained_centroids=0, profile_scans=0)
+    stats.update(
+        ms1_scans=0,
+        input_points=0,
+        retained_centroids=0,
+        profile_scans=0,
+        ion_mobility_ms1_frames=0,
+        ion_mobility_ms1_source_scans=0,
+        ion_mobility_ms1_array_spectra=0,
+        ion_mobility_ms1_profile_inferred_frames=0,
+    )
     trackers, acquisition_times = {}, {}
 
     def with_edges(features, polarity):
@@ -141,6 +150,13 @@ def extract_features(
         stats["input_points"] += len(scan.mz)
         if not scan.centroided:
             stats["profile_scans"] += 1
+        if scan.ion_mobility_scans > 0:
+            stats["ion_mobility_ms1_frames"] += 1
+            stats["ion_mobility_ms1_source_scans"] += scan.ion_mobility_scans
+        if scan.ion_mobility_array_collapsed:
+            stats["ion_mobility_ms1_array_spectra"] += 1
+        if scan.ion_mobility_profile_inferred:
+            stats["ion_mobility_ms1_profile_inferred_frames"] += 1
         mz, intensity, threshold = preprocessor(scan, config)
         stats["retained_centroids"] += len(mz)
         if spectra is not None:
@@ -446,7 +462,12 @@ def process_file(
             "acquisition_policy": {
                 "version": 1,
                 "requested_dia_policy": config.dia_policy,
+                "requested_ion_mobility_policy": config.ion_mobility_policy,
                 "applied": "dia_ms1_only" if acquisition.is_dia else "standard",
+                "ion_mobility_collapsed": bool(stats.get("ion_mobility_ms1_frames")),
+                "ion_mobility_profile_inferred": bool(
+                    stats.get("ion_mobility_ms1_profile_inferred_frames")
+                ),
                 "scope": "entire_file",
                 "disabled_operations": (
                     ["ms2_association", "ms2_seeded_features", "ms2_in_source_fragments"]

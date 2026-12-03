@@ -201,7 +201,11 @@ def seed_ms2_features(
         with closing(
             scan_source.ms1()
             if scan_source is not None
-            else iter_ms1(source, assume_centroid=config.assume_centroid)
+            else iter_ms1(
+                source,
+                assume_centroid=config.assume_centroid,
+                ion_mobility_policy=config.ion_mobility_policy,
+            )
         ) as scans:
             for scan in scans:
                 if scan.polarity not in schedules:

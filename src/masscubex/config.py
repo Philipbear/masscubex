@@ -89,6 +89,7 @@ class Config:
     isf_min_relative_intensity: float = 0.0
     isf_max_peaks: int = 0  # Zero retains all products from the selected spectrum.
     dia_policy: str = "process"
+    ion_mobility_policy: str = "collapse"
 
     def __post_init__(self):
         if not isinstance(self.dia_policy, str) or self.dia_policy not in {
@@ -97,6 +98,11 @@ class Config:
             "error",
         }:
             raise ValueError("dia_policy must be 'skip', 'process' or 'error'")
+        if not isinstance(self.ion_mobility_policy, str) or self.ion_mobility_policy not in {
+            "collapse",
+            "error",
+        }:
+            raise ValueError("ion_mobility_policy must be 'collapse' or 'error'")
         integer_minima = {
             "tuning_min_peaks": 20,
             "tuning_max_peaks": 20,
@@ -210,6 +216,7 @@ class Config:
             | {
                 "noise_mode",
                 "dia_policy",
+                "ion_mobility_policy",
                 "noise_estimator",
                 "noise_layout",
                 "profile_mode",

@@ -20,6 +20,29 @@ from .formats import file_format, open_xml
 from .spectrum_types import NON_MS_SPECTRUM_TERMS
 
 
+# PSI-MS scalar ion-mobility scan coordinates. Drift time and inverse reduced
+# ion mobility (1/K0) vary within one LC frame and can be collapsed to 2D
+# (m/z, RT). FAIMS compensation voltage steps on the chromatographic timescale
+# and must not be collapsed across compensation voltages.
+COLLAPSIBLE_IM_SCAN_TERMS = frozenset({"MS:1002476", "MS:1002815"})
+FAIMS_CV_TERM = "MS:1001581"
+# PSI-MS binaryDataArray accessions under MS:1002893 (ion mobility array).
+ION_MOBILITY_ARRAY_TERMS = frozenset(
+    {
+        "MS:1002477",  # mean ion mobility drift time array
+        "MS:1002816",  # mean ion mobility array
+        "MS:1002893",  # ion mobility array
+        "MS:1003006",  # mean inverse reduced ion mobility array
+        "MS:1003007",  # raw ion mobility array
+        "MS:1003008",  # raw inverse reduced ion mobility array
+        "MS:1003153",  # raw ion mobility drift time array
+        "MS:1003154",  # deconvoluted ion mobility array
+        "MS:1003155",  # deconvoluted inverse reduced ion mobility array
+        "MS:1003156",  # deconvoluted ion mobility drift time array
+    }
+)
+
+
 @dataclass(slots=True)
 class Scan:
     rt: float  # seconds
@@ -31,6 +54,9 @@ class Scan:
     spectrum_index: int = -1
     acquisition_range: tuple[float, float] | None = None
     invalid_acquisition_range: bool = False
+    ion_mobility_scans: int = 0
+    ion_mobility_array_collapsed: bool = False
+    ion_mobility_profile_inferred: bool = False
 
 
 @dataclass(slots=True)
@@ -225,8 +251,317 @@ def _mzml_binary(element, params, *, expected_length):
     return np.frombuffer(raw, dtype=dtype)
 
 
+def _validate_ion_mobility_policy(policy):
+    if not isinstance(policy, str) or policy not in {"collapse", "error"}:
+        raise ValueError("ion_mobility_policy must be 'collapse' or 'error'")
+
+
+def _has_finite_param(params, accession):
+    term = params.get(accession)
+    if term is None:
+        return False
+    raw = term.get("value")
+    if raw is None or str(raw).strip() == "":
+        return False
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Invalid spectrum metadata number: {raw}") from error
+    if math.isnan(value):
+        # Some exporters (e.g. MSnbase) emit drift time value="nan" on non-IM scans.
+        return False
+    if not math.isfinite(value):
+        raise ValueError(f"Invalid spectrum metadata number: {raw}")
+    return True
+
+
+def _ion_mobility_terms(spectrum_params, scan_params):
+    # ProteoWizard/ThermoRawFileParser emit MS:1001581 (FAIMS CV) on <spectrum>,
+    # while some converters place it on <scan>. Check both.
+    has_faims = _has_finite_param(spectrum_params, FAIMS_CV_TERM) or _has_finite_param(
+        scan_params, FAIMS_CV_TERM
+    )
+    has_collapsible = any(
+        _has_finite_param(scan_params, accession) for accession in COLLAPSIBLE_IM_SCAN_TERMS
+    )
+    return has_faims, has_collapsible
+
+
+def _count_im_profile_shoulders(mz, intensity):
+    """Count strong local maxima with symmetric 5-point regular-grid profile shoulders.
+
+    Raw Bruker timsTOF TOF-bin exports (both combined and uncollapsed) are often
+    labelled MS:1000127 (centroid) despite storing consecutive uniform-grid TOF
+    bins (~1.3-4 mDa spacing) across every peak. Requiring strict 5-point
+    monotonic shoulders on a tight regular grid (<=20 mDa step, <=1.25x ratio)
+    separates un-centroided TOF-bin profiles from true centroids without false
+    positives.
+    """
+    if mz.size < 5:
+        return 0
+    maxima = np.flatnonzero(
+        (intensity[1:-1] > intensity[:-2]) & (intensity[1:-1] > intensity[2:])
+    ) + 1
+    if maxima.size == 0:
+        return 0
+    count = min(maxima.size, 32)
+    strongest = maxima[np.argpartition(intensity[maxima], -count)[-count:]]
+    hits = 0
+    for apex in strongest:
+        if not 2 <= apex < mz.size - 2:
+            continue
+        left, inner_left, peak, inner_right, right = intensity[apex - 2 : apex + 3]
+        if not (peak > inner_left > left and peak > inner_right > right):
+            continue
+        spacing = np.diff(mz[apex - 2 : apex + 3])
+        smin = float(spacing.min())
+        smax = float(spacing.max())
+        if 0 < smin and smax <= 1.25 * smin and smax <= 0.02:
+            hits += 1
+    return hits
+
+
+class _IMProfileDetector:
+    """Bounded file-level profile detector for collapsed IM MS1 frames labelled centroid.
+
+    Buffers at most ``max_frames`` collapsed IM MS1 frames (and up to ``max_bytes``
+    of MS1 arrays, plus any interleaved MS2 records) to make one consistent
+    file-level decision rather than flipping centroid/profile per scan. Non-IM
+    scans and explicitly profile IM scans never enter this detector.
+    """
+
+    __slots__ = (
+        "max_frames",
+        "max_bytes",
+        "decided",
+        "inferred_profile",
+        "frames_seen",
+        "frames_with_hit",
+        "total_hits",
+        "buffered_bytes",
+        "buffer",
+    )
+
+    def __init__(self, max_frames=16, max_bytes=8 * 1024 * 1024):
+        self.max_frames = max_frames
+        self.max_bytes = max_bytes
+        self.decided = False
+        self.inferred_profile = False
+        self.frames_seen = 0
+        self.frames_with_hit = 0
+        self.total_hits = 0
+        self.buffered_bytes = 0
+        self.buffer = []
+
+    def _apply(self, item):
+        if (
+            self.inferred_profile
+            and isinstance(item, Scan)
+            and item.ion_mobility_scans > 0
+            and item.centroided
+        ):
+            item.centroided = False
+            item.ion_mobility_profile_inferred = True
+        return item
+
+    def push(self, item):
+        if self.decided:
+            yield self._apply(item)
+            return
+        if isinstance(item, Scan) and item.ion_mobility_scans > 0 and item.centroided:
+            if item.mz.size >= 5:
+                hits = _count_im_profile_shoulders(item.mz, item.intensity)
+                self.frames_seen += 1
+                self.total_hits += hits
+                if hits > 0:
+                    self.frames_with_hit += 1
+            self.buffered_bytes += item.mz.nbytes + item.intensity.nbytes
+            self.buffer.append(item)
+            if self.total_hits >= 8 and self.frames_with_hit >= 3:
+                self.inferred_profile = True
+                self.decided = True
+                yield from self._drain()
+            elif (
+                self.frames_seen >= self.max_frames
+                or self.buffered_bytes >= self.max_bytes
+                or len(self.buffer) >= 128
+            ):
+                self.inferred_profile = False
+                self.decided = True
+                yield from self._drain()
+            return
+        if self.buffer:
+            if item.mz is not None:
+                self.buffered_bytes += item.mz.nbytes + item.intensity.nbytes
+            self.buffer.append(item)
+            if self.buffered_bytes >= self.max_bytes or len(self.buffer) >= 256:
+                self.inferred_profile = self.total_hits >= 4 and self.frames_with_hit >= 2
+                self.decided = True
+                yield from self._drain()
+            return
+        yield item
+
+    def _drain(self):
+        items = self.buffer
+        self.buffer = []
+        self.buffered_bytes = 0
+        for item in items:
+            yield self._apply(item)
+
+    def flush(self):
+        if not self.decided:
+            # Short files with fewer than max_frames still qualify with >=4 hits across >=2 frames.
+            self.inferred_profile = self.total_hits >= 4 and self.frames_with_hit >= 2
+            self.decided = True
+        yield from self._drain()
+
+
+def _collapse_duplicate_mz(mz, intensity):
+    """Sum intensities at identical m/z values on a sorted array."""
+    if mz.size <= 1 or not np.any(mz[1:] == mz[:-1]):
+        return mz, intensity
+    starts = np.r_[0, np.flatnonzero(mz[1:] != mz[:-1]) + 1]
+    mz, intensity = mz[starts], np.add.reduceat(intensity, starts)
+    if not np.all(np.isfinite(intensity)):
+        raise ValueError("Intensity overflow while collapsing ion-mobility frame")
+    return mz, intensity
+
+
+class _IMFrameBuffer:
+    """Buffer consecutive IM-resolved MS1 scans sharing one (polarity, rt) frame."""
+
+    __slots__ = (
+        "rt",
+        "polarity",
+        "native_id",
+        "centroided",
+        "spectrum_index",
+        "acquisition_range",
+        "invalid_acquisition_range",
+        "has_im_array",
+        "mz_parts",
+        "intensity_parts",
+    )
+
+    def __init__(self, scan):
+        self.rt = scan.rt
+        self.polarity = scan.polarity
+        self.native_id = scan.native_id
+        self.centroided = scan.centroided
+        self.spectrum_index = scan.spectrum_index
+        self.acquisition_range = scan.acquisition_range
+        self.invalid_acquisition_range = scan.invalid_acquisition_range
+        self.has_im_array = scan.ion_mobility_array_collapsed
+        self.mz_parts = [scan.mz]
+        self.intensity_parts = [scan.intensity]
+
+    def matches(self, scan):
+        return scan.polarity == self.polarity and scan.rt == self.rt
+
+    def add(self, scan):
+        if scan.centroided != self.centroided:
+            raise ValueError(
+                f"Ion-mobility MS1 frame at {self.rt}s mixes centroid and profile spectra"
+            )
+        self.has_im_array |= scan.ion_mobility_array_collapsed
+        self.invalid_acquisition_range |= scan.invalid_acquisition_range
+        if scan.acquisition_range is not None:
+            if self.acquisition_range is None:
+                self.acquisition_range = scan.acquisition_range
+            else:
+                self.acquisition_range = (
+                    min(self.acquisition_range[0], scan.acquisition_range[0]),
+                    max(self.acquisition_range[1], scan.acquisition_range[1]),
+                )
+        self.mz_parts.append(scan.mz)
+        self.intensity_parts.append(scan.intensity)
+
+    def collapse(self):
+        count = len(self.mz_parts)
+        if count == 1:
+            mz, intensity = _collapse_duplicate_mz(self.mz_parts[0], self.intensity_parts[0])
+        else:
+            nonempty = [
+                (m, y) for m, y in zip(self.mz_parts, self.intensity_parts) if m.size > 0
+            ]
+            if not nonempty:
+                mz = np.empty(0, dtype=np.float64)
+                intensity = np.empty(0, dtype=np.float64)
+            elif len(nonempty) == 1:
+                mz, intensity = _collapse_duplicate_mz(nonempty[0][0], nonempty[0][1])
+            else:
+                single_min_da = None
+                single_min_sqrt = None
+                if not self.centroided:
+                    for part, _ in nonempty:
+                        if part.size >= 2:
+                            da = float(np.min(np.diff(part)))
+                            sq = float(np.min(np.diff(np.sqrt(part))))
+                            if single_min_da is None or da < single_min_da:
+                                single_min_da = da
+                            if single_min_sqrt is None or sq < single_min_sqrt:
+                                single_min_sqrt = sq
+                mz = np.concatenate([m for m, _ in nonempty])
+                intensity = np.concatenate([y for _, y in nonempty])
+                order = np.argsort(mz, kind="stable")
+                mz, intensity = mz[order], intensity[order]
+                mz, intensity = _collapse_duplicate_mz(mz, intensity)
+                if not self.centroided and mz.size > 1 and single_min_da is not None:
+                    merged_min_da = float(np.min(np.diff(mz)))
+                    merged_min_sqrt = float(np.min(np.diff(np.sqrt(mz))))
+                    shifted = (
+                        merged_min_da < 0.75 * single_min_da
+                        and merged_min_sqrt < 0.75 * single_min_sqrt
+                    )
+                    if not shifted:
+                        # Local interleaving check: on a shared grid, no foreign scan
+                        # can insert points strictly inside a single scan's regular
+                        # 3-point consecutive grid run.
+                        for part, _ in nonempty:
+                            if part.size < 3:
+                                continue
+                            steps = np.diff(part)
+                            d_left = steps[:-1]
+                            d_right = steps[1:]
+                            regular = np.maximum(d_left, d_right) <= 1.25 * np.minimum(
+                                d_left, d_right
+                            )
+                            if not np.any(regular):
+                                continue
+                            idx = np.searchsorted(mz, part)
+                            gaps = np.diff(idx)
+                            if np.any(regular & ((gaps[:-1] > 1) | (gaps[1:] > 1))):
+                                shifted = True
+                                break
+                    if shifted:
+                        raise ValueError(
+                            "Profile ion-mobility MS1 scans do not share a common m/z grid "
+                            "and cannot be collapsed without resampling"
+                        )
+        return Scan(
+            self.rt,
+            mz,
+            intensity,
+            self.polarity,
+            self.native_id,
+            self.centroided,
+            self.spectrum_index,
+            self.acquisition_range,
+            self.invalid_acquisition_range,
+            ion_mobility_scans=count,
+            ion_mobility_array_collapsed=self.has_im_array,
+        )
+
+
 def _mzml_scan(
-    element, groups, assume_centroid, include_ms2=False, decode_ms2=False, index=-1, sum_ms2=False
+    element,
+    groups,
+    assume_centroid,
+    include_ms2=False,
+    decode_ms2=False,
+    index=-1,
+    sum_ms2=False,
+    ion_mobility_policy="collapse",
 ):
     params = _params(element, groups)
     if params.keys() & NON_MS_SPECTRUM_TERMS:
@@ -235,7 +570,9 @@ def _mzml_scan(
         raise ValueError("mzML spectrum has no MS level")
     level = int(params["MS:1000511"]["value"])
     if level == 2 and include_ms2:
-        return _mzml_ms2(element, groups, params, decode_ms2, index, sum_ms2)
+        return _mzml_ms2(
+            element, groups, params, decode_ms2, index, sum_ms2, ion_mobility_policy
+        )
     if level != 1:
         return None
     native_id = element.get("id", "")
@@ -244,11 +581,18 @@ def _mzml_scan(
     polarity = _polarity(params)
     scan = element.find("{*}scanList/{*}scan")
     scan_params = _params(scan, groups) if scan is not None else {}
-    # A scalar mobility coordinate means frames must be collapsed beforehand.
-    if set(scan_params) & {"MS:1002476", "MS:1002815", "MS:1001581"}:
+    has_faims, has_collapsible_im = _ion_mobility_terms(params, scan_params)
+    if has_faims:
+        raise ValueError(
+            "FAIMS-resolved MS1 scans (MS:1001581) cannot be collapsed across "
+            "compensation voltages; split by compensation voltage before extraction"
+        )
+    if has_collapsible_im and ion_mobility_policy == "error":
         raise ValueError("Ion-mobility-resolved MS1 scans must be collapsed before extraction")
     rt = _mzml_time(scan_params, native_id, required=True)
-    mz, intensity = _mzml_arrays(element, groups, profile=mode is False)
+    mz, intensity, has_im_array = _mzml_arrays(element, groups, profile=mode is False)
+    if has_im_array and ion_mobility_policy == "error":
+        raise ValueError("Ion-mobility-resolved MS1 scans must be collapsed before extraction")
     ranges, invalid = [], False
     # Read each window separately: flattening CV terms loses multiple windows.
     for window in element.findall("{*}scanList/{*}scan/{*}scanWindowList/{*}scanWindow"):
@@ -261,7 +605,20 @@ def _mzml_scan(
         if bounds is not None:
             ranges.append(bounds)
     acquired = (min(r[0] for r in ranges), max(r[1] for r in ranges)) if ranges else None
-    return Scan(rt, mz, intensity, polarity, native_id, mode is not False, index, acquired, invalid)
+    is_im = has_collapsible_im or has_im_array
+    return Scan(
+        rt,
+        mz,
+        intensity,
+        polarity,
+        native_id,
+        mode is not False,
+        index,
+        acquired,
+        invalid,
+        ion_mobility_scans=1 if is_im else 0,
+        ion_mobility_array_collapsed=has_im_array,
+    )
 
 
 def _mzml_time(scan_params, native_id, required=False):
@@ -291,8 +648,11 @@ def _mzml_arrays(element, groups, profile=False):
     if expected < 0:
         raise ValueError("Missing or invalid defaultArrayLength")
     arrays = {}
+    has_im_array = False
     for array in element.findall("{*}binaryDataArrayList/{*}binaryDataArray"):
         array_params = _params(array, groups)
+        if array_params.keys() & ION_MOBILITY_ARRAY_TERMS:
+            has_im_array = True
         keys = set(array_params) & {"MS:1000514", "MS:1000515"}
         if not keys:
             continue
@@ -310,7 +670,7 @@ def _mzml_arrays(element, groups, profile=False):
     mz, intensity = _arrays(
         arrays.get("MS:1000514", []), arrays.get("MS:1000515", []), profile=profile
     )
-    return mz, intensity
+    return mz, intensity, has_im_array
 
 
 def _ms2_arrays(result, mz, intensity, retain):
@@ -322,7 +682,15 @@ def _ms2_arrays(result, mz, intensity, retain):
         result.mz, result.intensity = mz, intensity
 
 
-def _mzml_ms2(element, groups, params, decode, index, sum_ms2=False):
+def _mzml_ms2(
+    element,
+    groups,
+    params,
+    decode,
+    index,
+    sum_ms2=False,
+    ion_mobility_policy="collapse",
+):
     native_id = element.get("id", "")
     scan = element.find("{*}scanList/{*}scan")
     scan_params = _params(scan, groups) if scan is not None else {}
@@ -368,15 +736,34 @@ def _mzml_ms2(element, groups, params, decode, index, sum_ms2=False):
         charge = ions.get("MS:1000041", {}).get("value")
         result.precursor_charge = int(charge) if charge not in (None, "") else None
     if sum_ms2 or (decode and mode is True):
-        mz, intensity = _mzml_arrays(element, groups, profile=mode is False)
+        mz, intensity, has_im_array = _mzml_arrays(element, groups, profile=mode is False)
+        if has_im_array and ion_mobility_policy == "collapse":
+            mz, intensity = _collapse_duplicate_mz(mz, intensity)
         _ms2_arrays(result, mz, intensity, decode)
     return result
 
 
-def _iter_mzml(stream, assume_centroid, include_ms2=False, decode_ms2=False, sum_ms2=False):
+def _iter_mzml(
+    stream,
+    assume_centroid,
+    include_ms2=False,
+    decode_ms2=False,
+    sum_ms2=False,
+    ion_mobility_policy="collapse",
+):
     groups = {}
     index = 0
     root_seen = False
+    im_frame = None
+    deferred_ms2 = []
+    profile_detector = _IMProfileDetector() if ion_mobility_policy == "collapse" else None
+
+    def emit(item):
+        if profile_detector is None:
+            yield item
+        else:
+            yield from profile_detector.push(item)
+
     tags = tuple(
         "{*}" + name
         for name in (
@@ -411,14 +798,67 @@ def _iter_mzml(stream, assume_centroid, include_ms2=False, decode_ms2=False, sum
             _release(element)
         elif tag == "spectrum":
             scan = _mzml_scan(
-                element, groups, assume_centroid, include_ms2, decode_ms2, index, sum_ms2
+                element,
+                groups,
+                assume_centroid,
+                include_ms2,
+                decode_ms2,
+                index,
+                sum_ms2,
+                ion_mobility_policy,
             )
             index += 1
             _release(element)
-            if scan is not None:
-                yield scan
+            if scan is None:
+                continue
+            if isinstance(scan, MS2Scan):
+                if im_frame is None:
+                    yield from emit(scan)
+                elif (
+                    scan.rt is not None
+                    and scan.rt == im_frame.rt
+                    and scan.polarity in {im_frame.polarity, "unknown"}
+                ):
+                    deferred_ms2.append(scan)
+                else:
+                    yield from emit(im_frame.collapse())
+                    im_frame = None
+                    if deferred_ms2:
+                        for ms2_scan in deferred_ms2:
+                            yield from emit(ms2_scan)
+                        deferred_ms2.clear()
+                    yield from emit(scan)
+            elif scan.ion_mobility_scans > 0:
+                if scan.rt is not None and (not math.isfinite(scan.rt) or scan.rt < 0):
+                    raise ValueError(f"Invalid retention time in scan {scan.native_id}")
+                if im_frame is not None and im_frame.matches(scan):
+                    im_frame.add(scan)
+                else:
+                    if im_frame is not None:
+                        yield from emit(im_frame.collapse())
+                        if deferred_ms2:
+                            for ms2_scan in deferred_ms2:
+                                yield from emit(ms2_scan)
+                            deferred_ms2.clear()
+                    im_frame = _IMFrameBuffer(scan)
+            else:
+                if im_frame is not None:
+                    yield from emit(im_frame.collapse())
+                    im_frame = None
+                    if deferred_ms2:
+                        for ms2_scan in deferred_ms2:
+                            yield from emit(ms2_scan)
+                        deferred_ms2.clear()
+                yield from emit(scan)
         elif tag in {"chromatogram", "offset", "index"}:
             _release(element)
+    if im_frame is not None:
+        yield from emit(im_frame.collapse())
+        if deferred_ms2:
+            for ms2_scan in deferred_ms2:
+                yield from emit(ms2_scan)
+    if profile_detector is not None:
+        yield from profile_detector.flush()
     if not root_seen:
         raise ValueError("Expected an mzML document")
 
@@ -629,29 +1069,54 @@ def _iter_mzxml(stream, assume_centroid, include_ms2=False, decode_ms2=False, su
         raise ValueError("Expected an mzXML document")
 
 
-def iter_ms1(path, *, assume_centroid=False):
+def iter_ms1(path, *, assume_centroid=False, ion_mobility_policy="collapse"):
     """Yield normalized MS1 scans in acquisition order, times in seconds.
 
     Explicit profile spectra retain their samples for mass detection.
     ``assume_centroid`` only allows missing centroid metadata; it never
     re-labels explicit profile data. Non-MS1 spectra skip binary decoding.
     """
-    yield from iter_scans(path, assume_centroid=assume_centroid, include_ms2=False)
+    yield from iter_scans(
+        path,
+        assume_centroid=assume_centroid,
+        include_ms2=False,
+        ion_mobility_policy=ion_mobility_policy,
+    )
 
 
-def iter_scans(path, *, assume_centroid=False, include_ms2=True, decode_ms2=False, sum_ms2=False):
+def iter_scans(
+    path,
+    *,
+    assume_centroid=False,
+    include_ms2=True,
+    decode_ms2=False,
+    sum_ms2=False,
+    ion_mobility_policy="collapse",
+):
     """Yield MS1 arrays and MS2 metadata in acquisition order.
 
     MS2 arrays remain undecoded unless requested for fragment evidence or
     summed-intensity ranking. Summing alone immediately discards the arrays.
     Native scan numbers and zero-based spectrum indices are separate identifiers.
     """
+    _validate_ion_mobility_policy(ion_mobility_policy)
     path = Path(path)
     kind = file_format(path)
-    reader = _iter_mzml if kind == "mzml" else _iter_mzxml
     try:
         with open_xml(path) as stream:
-            for scan in reader(stream, assume_centroid, include_ms2, decode_ms2, sum_ms2):
+            scans = (
+                _iter_mzml(
+                    stream,
+                    assume_centroid,
+                    include_ms2,
+                    decode_ms2,
+                    sum_ms2,
+                    ion_mobility_policy,
+                )
+                if kind == "mzml"
+                else _iter_mzxml(stream, assume_centroid, include_ms2, decode_ms2, sum_ms2)
+            )
+            for scan in scans:
                 if scan.rt is not None and (not math.isfinite(scan.rt) or scan.rt < 0):
                     raise ValueError(f"Invalid retention time in scan {scan.native_id}")
                 yield scan

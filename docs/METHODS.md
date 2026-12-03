@@ -42,7 +42,19 @@ Retention times are converted to seconds for I/O and upstream minutes for
 scientific finalization. The upstream acquisition range is 0–10,000 minutes.
 Polarity streams are processed independently: a scan of another polarity does
 not advance the missing-scan counter. Unknown polarity is not silently assigned
-to a known stream. Ion-mobility-resolved MS1 inputs are not collapsed implicitly.
+to a known stream. Drift-time (`MS:1002476`), inverse reduced mobility
+(`MS:1002815`) and combined ion-mobility binary-array (`MS:1002893` /
+`MS:1003006` etc.) MS1 inputs are collapsed per `(polarity, RT)` frame by
+summing intensities at identical `m/z` values before MS1 noise estimation
+(`--ion-mobility-policy collapse`, default; `--ion-mobility-policy error`
+rejects them). Collapsed IM MS1 files mislabelled `centroid` (`MS:1000127`)
+that exhibit regular-grid 5-point profile shoulders across frames (such as raw
+ProteoWizard Bruker timsTOF TOF-bin exports) are reclassified consistently as
+profile for `centroid_profile()` and recorded in sidecar provenance. Profile IM
+frames require a shared `m/z` grid across drift scans and fail explicitly if
+scans are shifted rather than resampling silently. FAIMS compensation voltages
+(`MS:1001581`, on either `<spectrum>` or `<scan>`) are not collapsed across CVs
+and remain rejected. Non-IM inputs do not enter the collapse path.
 
 ## Adaptive MS1 noise
 

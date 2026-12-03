@@ -102,9 +102,15 @@ Files containing only these spectra receive a specific no-mass-spectra error.
 Source spectrum indices retain their original positions across skipped entries.
 
 Chromatogram-only MRM/SRM exports have no mass spectra and receive a specific
-file error before calibration. Mobility-resolved MS1 remains unsupported until
-frames are collapsed explicitly. Invalid XML, binary encodings and arrays remain
-file errors; no partial feature table is published.
+file error before calibration. Drift-time (`MS:1002476`) and inverse reduced
+ion mobility (`MS:1002815`) MS1 frames, including combined-ion-mobility binary
+array spectra (`MS:1002893` and children such as `MS:1003006`), are collapsed
+to 2D `(m/z, RT)` MS1 spectra by default (`--ion-mobility-policy collapse`);
+use `--ion-mobility-policy error` to reject them. Non-finite/NaN drift-time
+placeholders emitted by some non-IM exporters are ignored. FAIMS compensation
+voltages (`MS:1001581`) switch on the chromatographic timescale and are never
+collapsed across CVs; they remain rejected. Invalid XML, binary encodings and
+arrays remain file errors; no partial feature table is published.
 
 Agilent MassHunter `scanId=N` is retained as its native numeric scan ID. Compound
 identifiers such as SCIEX cycle/experiment tuples are not converted into invented

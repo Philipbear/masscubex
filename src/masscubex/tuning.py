@@ -431,7 +431,10 @@ def calibrate_file(source, config, *, scan_source=None):
         scan_source.scans()
         if scan_source is not None
         else iter_scans(
-            source, assume_centroid=config.assume_centroid, include_ms2=config.associate_ms2
+            source,
+            assume_centroid=config.assume_centroid,
+            include_ms2=config.associate_ms2,
+            ion_mobility_policy=config.ion_mobility_policy,
         )
     ) as scans:
         for scan in scans:
