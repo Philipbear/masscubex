@@ -219,13 +219,14 @@ def test_repeated_ms2_does_not_satisfy_distinct_anchor_minimum():
     assert info["ms2_status"] == "ms1_fallback"
     assert all(r["ms2_status"] == "file_wide_fallback" for r in info["regions"])
     assert all(
-        r.ms2_mz_tolerance_ppm == min(Config().tuning_search_ppm, max(10.0, 2.0 * config.mz_tolerance_ppm))
+        r.ms2_mz_tolerance_ppm
+        == min(Config().tuning_search_ppm, max(10.0, 2.0 * r.mz_tolerance_ppm))
         for r in config.mass_regions
     )
     assert all(
         r.ms2_mz_tolerance_da
         == max(
-            config.ms2_mz_tolerance_da,
+            r.mz_tolerance_da,
             min(Config().tuning_search_da, max(0.01, 2.0 * r.mz_tolerance_da)),
         )
         for r in config.mass_regions

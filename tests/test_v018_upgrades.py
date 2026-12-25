@@ -1072,3 +1072,199 @@ def test_dense_carpet_sub_noise_shot_noise_seed_pruned_while_clean_weak_peak_kep
     assert meta["ms2_unassigned_reasons"].get("noise_floor_ms2_seed") == 1
     assert len(seeded) == 1 and seeded[0]["mz"] == pytest.approx(350.5, abs=1e-4)
     assert meta["ms2_assigned"] + meta["ms2_unassigned"] == meta["ms2_scans"] == 2
+
+
+# ---------------------------------------------------------------------------
+# 8. Hardening Review Regression Tests (Parity, Peeling, +H/+H2, Regional, Noise)
+# ---------------------------------------------------------------------------
+
+
+def test_weak_ms2_seeded_leaf_isotope_parquet_tsv_parity(tmp_path):
+    y = [100, 400, 1200, 2000, 1200, 400, 100]
+    m0 = 311.0814
+    specs = [mzml_spectrum(i + 1, float(i), [m0], [float(v)]) for i, v in enumerate(y)]
+    # Weak ms2_seeded M+1 with no MS1 signal -> absorbed in Stage 1b with correlation=None.
+    specs.append(
+        mzml_spectrum(20, 3.1, [150.0], [50.0], level=2, precursor=precursor_mzml(m0 + 1.003355))
+    )
+    src = write_mzml(tmp_path / "leaf_parity.mzML", specs)
+    cfg = Config(auto_tune=False, noise_mode="none", include_ion_relations=True, adduct_ids=(1,))
+    pq, tsv = tmp_path / "out.parquet", tmp_path / "out.tsv"
+    process_file(src, pq, config=cfg)
+    process_file(src, tsv, config=cfg)
+    pq_rows = list(iter_feature_rows(pq))
+    tsv_rows = list(iter_feature_rows(tsv))
+    assert pq_rows == tsv_rows and len(pq_rows) == 2
+    assert pq_rows[1]["isotope_state"] == "M+1"
+    assert pq_rows[1]["ion_relations"][0]["correlation"] is None
+
+
+def test_stage1_dag_peels_closely_eluting_isomer_envelopes():
+    t = np.arange(5.0, 18.0, 0.5, dtype=np.float64)
+    ya = 1000.0 * np.exp(-0.5 * ((t - 10.0) / 0.8) ** 2)
+    yb = 1000.0 * np.exp(-0.5 * ((t - 11.8) / 0.8) ** 2)
+    ma = (t >= 7.5) & (t <= 10.5)
+    mb = (t >= 11.0) & (t <= 14.5)
+    fa0 = _make_feature(200.1000, (ya + yb)[ma], t[ma])
+    fa1 = _make_feature(201.103355, (0.3 * (ya + yb))[ma], t[ma])
+    fb0 = _make_feature(200.10001, (ya + yb)[mb], t[mb])
+    fb1 = _make_feature(201.103365, (0.3 * (ya + yb))[mb], t[mb])
+    stats = {}
+    with GroupingSpectra(dtype="float64") as sp:
+        for ti, y0, y1 in zip(t, ya + yb, 0.3 * (ya + yb)):
+            sp.append(float(ti), "positive", np.array([200.1000, 201.103355]), np.array([y0, y1]))
+        group_ions([fa0, fa1, fb0, fb1], [], Config(adduct_ids=(1,)), stats, spectra=sp)
+    assert fa1.is_isotope is True and fa1.group_id == fa0.group_id
+    assert fb1.is_isotope is True and fb1.group_id == fb0.group_id
+    assert fa0.group_id != fb0.group_id
+    assert stats["isotope_relations"] == 2
+
+
+def test_dag_universal_h2_guard_blocks_m1_to_m3_and_m2_to_m4_leaks():
+    y = np.array([1, 4, 12, 20, 12, 4, 1], dtype=np.float64)
+    m0 = 758.5694
+    f0 = _make_feature(m0, y * 1000)
+    f1 = _make_feature(m0 + 1.003355, y * 450)
+    f2 = _make_feature(m0 + 2.0105, y * 200)  # <= 2.0110
+    f3 = _make_feature(m0 + 1.003355 + 2.01565, y * 150)  # M+1 + H2 -> MUST be rejected!
+    cfg = Config(
+        adduct_ids=(1,),
+        mz_tolerance_ppm=15.0,
+        mz_tolerance_da=0.005,
+        group_mz_tolerance_ppm=15.0,
+        group_mz_tolerance_da=0.005,
+    )
+    stats = {}
+    with GroupingSpectra(dtype="float64") as sp:
+        for i in range(len(y)):
+            sp.append(
+                float(i),
+                "positive",
+                np.array([f0.mz, f1.mz, f2.mz, f3.mz]),
+                np.array([1000 * y[i], 450 * y[i], 200 * y[i], 150 * y[i]]),
+            )
+        group_ions([f0, f1, f2, f3], [], cfg, stats, configs={"positive": cfg}, spectra=sp)
+    assert f3.is_isotope is False and f3.isotope_state == "M+0" and f3.group_id != f0.group_id
+
+
+def test_stage1b_rejects_plus_h_and_duplicate_step_collisions():
+    y = np.array([1, 4, 12, 20, 12, 4, 1], dtype=np.float64)
+    m0 = 300.1234
+    cfg_orb = Config(
+        adduct_ids=(1,),
+        mz_tolerance_da=0.0015,
+        mz_tolerance_ppm=5.0,
+        ms2_mz_tolerance_da=0.01,
+        ms2_mz_tolerance_ppm=10.0,
+    )
+    # 1. +H (+1.007825) must never be absorbed as an uncorrelated M+1 leaf.
+    f0 = _make_feature(m0, y * 1000)
+    f_plus_h = Feature(
+        mz=m0 + 1.007825,
+        rt_apex_seconds=3.0,
+        rt_start_seconds=0.0,
+        rt_end_seconds=6.0,
+        peak_height=10.0,
+        peak_area=None,
+        scan_count=0,
+        apex_noise_threshold=100.0,
+        apex_threshold_ratio=None,
+        polarity="positive",
+        feature_origin="ms2_seeded",
+        ms1_quant_status="imputed_noise",
+        trace=np.empty((0, 2)),
+    )
+    with GroupingSpectra(dtype="float64") as sp:
+        for val, ti in f0.trace:
+            sp.append(float(ti), "positive", np.array([f0.mz]), np.array([val]))
+        group_ions([f0, f_plus_h], [], cfg_orb, {}, configs={"positive": cfg_orb}, spectra=sp)
+    assert f_plus_h.is_isotope is False and f_plus_h.group_id != f0.group_id
+
+    # 2. Existing MS1 M+1 blocks a second weak ms2_seeded leaf from duplicating M+1.
+    g0 = _make_feature(m0, y * 1000)
+    g1 = _make_feature(m0 + 1.003355, y * 200)
+    g_dup = Feature(
+        mz=m0 + 1.0045,
+        rt_apex_seconds=3.0,
+        rt_start_seconds=0.0,
+        rt_end_seconds=6.0,
+        peak_height=10.0,
+        peak_area=None,
+        scan_count=0,
+        apex_noise_threshold=100.0,
+        apex_threshold_ratio=None,
+        polarity="positive",
+        feature_origin="ms2_seeded",
+        ms1_quant_status="imputed_noise",
+        trace=np.empty((0, 2)),
+    )
+    with GroupingSpectra(dtype="float64") as sp:
+        for i in range(len(y)):
+            sp.append(float(i), "positive", np.array([g0.mz, g1.mz]), np.array([1000 * y[i], 200 * y[i]]))
+        group_ions([g0, g1, g_dup], [], cfg_orb, {}, configs={"positive": cfg_orb}, spectra=sp)
+    assert g1.is_isotope is True and g1.group_id == g0.group_id
+    assert g_dup.is_isotope is False and g_dup.group_id != g0.group_id
+
+
+def test_regional_ms1_fallback_does_not_inflate_tight_low_mass_region():
+    from masscubex.tuning import Representative, derive_settings
+
+    anchors = [
+        Representative(120.0 + i * 2, 20.0 + i * 2, 17.0 + i * 2, 23.0 + i * 2, 1e5, 6.0, 12.0, (120.0 + i * 2) * 3e-6, 3.0, 12, 0.96)
+        for i in range(25)
+    ] + [
+        Representative(800.0 + i * 5, 20.0 + i * 2, 17.0 + i * 2, 23.0 + i * 2, 1e5, 6.0, 12.0, (800.0 + i * 5) * 20e-6, 20.0, 12, 0.96)
+        for i in range(25)
+    ]
+    cfg, info = derive_settings(anchors, [0.5] * 100, [], Config(), "positive")
+    assert info["ms2_status"] == "ms1_fallback"
+    assert cfg.mass_regions[0].ms2_mz_tolerance_ppm == pytest.approx(10.0)
+    assert cfg.mass_regions[1].ms2_mz_tolerance_ppm == pytest.approx(50.0)
+    assert cfg.mass_regions[2].ms2_mz_tolerance_ppm == pytest.approx(40.0)
+
+
+def test_fixed_window_preserves_smooth_multi_isomer_and_prunes_dense_zero_ms1_phantom(tmp_path):
+    # 1. Smooth 5-isomer EIC in fixed_window must NOT be killed by noisy_ms1_gapfill.
+    t = np.arange(0.0, 35.0, 0.25)
+    y = sum(100.0 * np.exp(-0.5 * ((t - c) / 0.7) ** 2) for c in (5, 10, 15, 20, 25))
+    spectra = [
+        mzml_spectrum(i + 1, float(ti), [250.1], [float(yi)]) for i, (ti, yi) in enumerate(zip(t, y))
+    ]
+    spectra.append(
+        mzml_spectrum(500, 15.1, [120.0], [50.0], level=2, precursor=precursor_mzml(250.1))
+    )
+    src = write_mzml(tmp_path / "iso.mzML", spectra)
+    out = tmp_path / "iso.parquet"
+    res = process_file(
+        src,
+        out,
+        config=Config(auto_tune=False, noise_mode="none", min_intensity=200.0, ms2_gapfill_rt_window=15.0),
+    )
+    assert res.features == 1
+
+    # 2. Dense noise carpet zero-MS1 phantom trigger (scan_count==0) is pruned as noise_floor_ms2_seed.
+    rng = np.random.default_rng(778)
+    base_mz = np.linspace(100.0, 500.0, 1800)
+    bg_mz = base_mz[np.abs(base_mz - 275.5) > 0.05]
+    d_specs = [
+        mzml_spectrum(i + 1, float(i), bg_mz, rng.lognormal(3.0, 0.25, len(bg_mz)))
+        for i in range(15)
+    ]
+    d_specs.append(
+        mzml_spectrum(100, 7.1, [110.0], [20.0], level=2, precursor=precursor_mzml(275.5))
+    )
+    src_d = write_mzml(tmp_path / "dense_zero.mzML", d_specs)
+    out_d = tmp_path / "dense_zero.parquet"
+    process_file(src_d, out_d, config=Config(auto_tune=False))
+    meta_d = json.loads(Path(str(out_d) + ".json").read_text())
+    assert meta_d["ms2_seeded_features"] == 0
+    assert meta_d["ms2_unassigned_reasons"].get("noise_floor_ms2_seed") == 1
+
+
+def test_robust_noise_rejects_partial_range_dense_shot_noise_bin():
+    rng = np.random.default_rng(123)
+    # 500 shot-noise pts/100Da in [100, 300] diluted by 20 stray peaks across [300, 2000].
+    mz = np.sort(np.concatenate([rng.uniform(100.0, 300.0, 1000), rng.uniform(300.0, 2000.0, 20)]))
+    y = rng.lognormal(3.5, 0.35, len(mz))
+    _, _, thr = estimate_noise(mz, y, Config())
+    assert int(np.count_nonzero(y > thr)) < 40

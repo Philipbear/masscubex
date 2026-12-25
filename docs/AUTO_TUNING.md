@@ -208,8 +208,9 @@ has fewer than 20 selected-ion representatives (for example mzXML files without
 `selectedIonMz`, blanks, or low-MS2 standards), `ms2_status` is set to
 `"ms1_fallback"` and MS2 tolerances fall back to a bounded 2× multiple of the
 tuned MS1 tolerance (`min(tuning_search_da, max(0.01 Da, 2 × ms1_da))` and
-`min(tuning_search_ppm, max(10 ppm, 2 × ms1_ppm))`, never narrower than local
-MS1) rather than retaining the wide ±0.1 Da uncalibrated default. With fewer
+`min(tuning_search_ppm, max(10 ppm, 2 × ms1_ppm))`, applied independently from
+each MS1-tuned region's local tolerances and never narrower than local MS1)
+rather than retaining the wide ±0.1 Da uncalibrated default. With fewer
 than 20 global MS1 anchors, unknown polarity or no usable cadence, retain the
 configured fallbacks instead of fitting regions: default uncalibrated MS1 is
 ±0.01 Da (0 ppm) and default uncalibrated MS2 is ±0.1 Da (0 ppm). Explicit user
@@ -346,13 +347,18 @@ scans in `unassigned_ms2` (preserving exact MS2 accounting):
 - Unmatched MS2 precursors landing on an MS1 background-bleed or sawtooth span
   explicitly rejected by `peak_shape_guard` are skipped (`discarded_ms1_noise`)
   rather than resurrected as repeated seeded rows.
-- Gap-filled raw EICs with `scan_count >= 5` that fail `peak_shape_guard`
-  (`noise_score > peak_noise_score_limit` and `gaussian_similarity < 0.50`) are
-  pruned (`noisy_ms1_gapfill`).
+- Gap-filled raw EICs with `scan_count >= 5` that trigger the sawtooth/bleed
+  `peak_shape_guard` (sparing smooth multi-isomer EICs) with low Gaussian
+  similarity (`< 0.50`, or `< 0.70` on dense carpets where a 1-scan noise spike
+  inflates delta-fit similarity) are pruned (`noisy_ms1_gapfill`).
 - On dense shot-noise carpets (`noise_mode="adaptive"`, `noise_estimator="robust"`,
-  majority dense centroid scans), sub-noise non-peak shot-noise hits lacking
-  local signal, a 3-of-4 continuity core, or chromatographic bell shape
-  (`gaussian_similarity >= 0.50`) are pruned (`noise_floor_ms2_seed`).
+  majority dense centroid scans), phantom triggers with zero observed raw MS1
+  signal (`no_ms1_signal`, `no_local_ms1_signal`, `no_local_peak`,
+  `imputed_noise`, preserving `sampling_limit`) and sub-noise or jagged non-peak
+  shot-noise hits lacking local signal, a 3-of-4 continuity core, or smooth
+  chromatographic bell shape are pruned (`noise_floor_ms2_seed`). Sparse
+  vendor-thresholded spectra (e.g., Orbitrap FTMS) retain `imputed_noise` and
+  weak/1-peak small-molecule seeds unchanged.
 
 ## Polarity and reproducibility
 

@@ -398,84 +398,116 @@ def _discover_isotope_envelopes(
                         visited.add(nxt)
                         stack.append(nxt)
             comp.sort(key=lambda i: masses[i])
-            if z > 1:
-                comp_set = set(comp)
-                has_step1 = any(
-                    st == 1 and v in comp_set for u in comp for v, st, _, _, _ in out_adj[u]
-                )
-                if not has_step1:
-                    continue
-            root = comp[0]
-            # Step-by-step topological DP from root: commit the unique winning
-            # node at step s ONLY after all edges from steps s-1 and s-2 have
-            # been evaluated, so a losing candidate at step s can never spawn
-            # orphan descendants at steps s+1 or s+2.
-            step_node = {0: root}
-            committed_nodes = {root}
-            best_for_step = {}  # step -> (rank_tuple, node, corr, n_pos, target_mz)
-            step = 0
+            # Peel independent monoisotopic envelopes from the component so closely
+            # eluting isomers (whose cross-edges merged them into one undirected
+            # component) each recover their own isotope envelope instead of being
+            # abandoned after the first root.
+            uncommitted = set(comp)
             while True:
-                if step > 0:
-                    cand = best_for_step.get(step)
-                    if cand is not None and cand[1] not in committed_nodes:
-                        step_node[step] = cand[1]
-                        committed_nodes.add(cand[1])
-                u = step_node.get(step)
-                if u is not None:
-                    for v, st, r, n_pos, dm_err in out_adj[u]:
-                        if v in committed_nodes:
-                            continue
-                        step_v = step + st
-                        if step_v == 2 and (masses[v] - masses[root]) > 2.0110 / z:
-                            continue
-                        rt_diff = abs(apices[v] - apices[u])
-                        rank = (r, -rt_diff, -dm_err, heights[v])
-                        prev = best_for_step.get(step_v)
-                        if prev is None or rank > prev[0]:
-                            target_mz = masses[root] + step_v * (C13_DELTA / z)
-                            best_for_step[step_v] = (rank, v, r, n_pos, target_mz)
-                step += 1
-                if step not in best_for_step and (step + 1) not in best_for_step:
+                in_deg = {}
+                has_out = set()
+                for u in uncommitted:
+                    for v, _, _, _, _ in out_adj[u]:
+                        if v in uncommitted:
+                            has_out.add(u)
+                            in_deg[v] = in_deg.get(v, 0) + 1
+                if not has_out:
                     break
-            members = [
-                (
-                    step_node[k],
-                    k,
-                    z,
-                    best_for_step[k][2],
-                    best_for_step[k][3],
-                    best_for_step[k][4],
-                )
-                for k in sorted(step_node)
-                if k > 0
-            ]
-            if not members:
-                continue
-            envelopes[root] = members
-            charge_of[root] = z
-            remaining.discard(root)
-            for node, _, zz, _, _, _ in members:
-                iso_child_root[node] = root
-                charge_of[node] = zz
-                remaining.discard(node)
+                root_cands = [u for u in has_out if in_deg.get(u, 0) == 0]
+                if not root_cands:
+                    root_cands = list(has_out)
+                root = min(root_cands, key=lambda i: (masses[i], -heights[i], i))
+                # Step-by-step topological DP from root: commit the unique winning
+                # node at step s ONLY after all edges from steps s-1 and s-2 have
+                # been evaluated, so a losing candidate at step s can never spawn
+                # orphan descendants at steps s+1 or s+2.
+                step_node = {0: root}
+                committed_nodes = {root}
+                best_for_step = {}  # step -> (rank_tuple, node, corr, n_pos, target_mz, edge_step)
+                step = 0
+                while True:
+                    if step > 0:
+                        cand = best_for_step.get(step)
+                        if cand is not None and cand[1] not in committed_nodes:
+                            step_node[step] = cand[1]
+                            committed_nodes.add(cand[1])
+                    u = step_node.get(step)
+                    if u is not None:
+                        for v, st, r, n_pos, dm_err in out_adj[u]:
+                            if v not in uncommitted or v in committed_nodes:
+                                continue
+                            step_v = step + st
+                            # Universal cumulative & 2-step +H2 guard across ALL steps >= 2
+                            # (prevents M+0->M+2, M+1->M+3, M+2->M+4 +H2 leaks on wide Q-TOF).
+                            if step_v >= 2:
+                                if (masses[v] - masses[root]) > step_v * 1.0055 / z:
+                                    continue
+                                prev2 = step_node.get(step_v - 2)
+                                if prev2 is not None and (masses[v] - masses[prev2]) > 2.0110 / z:
+                                    continue
+                            rt_diff = abs(apices[v] - apices[u])
+                            rank = (r, -rt_diff, -dm_err, heights[v])
+                            prev = best_for_step.get(step_v)
+                            if prev is None or rank > prev[0]:
+                                target_mz = masses[root] + step_v * (C13_DELTA / z)
+                                best_for_step[step_v] = (rank, v, r, n_pos, target_mz, st)
+                    step += 1
+                    if step not in best_for_step and (step + 1) not in best_for_step:
+                        break
+                members = [
+                    (
+                        step_node[k],
+                        k,
+                        z,
+                        best_for_step[k][2],
+                        best_for_step[k][3],
+                        best_for_step[k][4],
+                    )
+                    for k in sorted(step_node)
+                    if k > 0
+                ]
+                if not members or (
+                    z > 1 and not any(best_for_step[k][5] == 1 for k in step_node if k > 0)
+                ):
+                    uncommitted.discard(root)
+                    continue
+                envelopes[root] = members
+                charge_of[root] = z
+                remaining.discard(root)
+                uncommitted.discard(root)
+                for node, _, zz, _, _, _ in members:
+                    iso_child_root[node] = root
+                    charge_of[node] = zz
+                    remaining.discard(node)
+                    uncommitted.discard(node)
 
     # Stage 1b: Strictly leaf-only absorption of weak ms2_seeded (scan_count < 3)
     # isotope candidates under co-eluting MS1-supported (>= 3 scan) parents.
-    # Weak leaves never become M+0 roots, never invent z > 1, and never chain.
+    # Weak leaves never become M+0 roots, never invent z > 1, never chain, and
+    # never duplicate an already-occupied (root, step) slot.
     parent_info = {}  # node_idx -> (root_idx, step_u, z)
+    root_step_node = {}  # (root_idx, step) -> node_idx
+    occupied_steps = set()
     for root_idx, members in envelopes.items():
         z_root = charge_of[root_idx]
         parent_info[root_idx] = (root_idx, 0, z_root)
+        root_step_node[(root_idx, 0)] = root_idx
         for node_idx, step_k, zz, _, _, _ in members:
             parent_info[node_idx] = (root_idx, step_k, zz)
+            root_step_node[(root_idx, step_k)] = node_idx
+            occupied_steps.add((root_idx, step_k))
     for u in remaining:
         parent_info[u] = (u, 0, 1)
+        root_step_node[(u, 0)] = u
 
     if parent_info:
         parent_ids = np.array(
             sorted(parent_info, key=lambda idx: masses[idx]), dtype=np.int64
         )
         parent_masses = masses[parent_ids]
+        # Collect best candidate per unoccupied (root_idx, step_v) to preserve
+        # the unique-node-per-step invariant across both Stage 1 and Stage 1b.
+        best_leaf_for_slot = {}  # (root_idx, step_v) -> (rank, v, z, parent_u)
         for v in range(n):
             if v in iso_child_root or v in envelopes:
                 continue
@@ -491,7 +523,9 @@ def _discover_isotope_envelopes(
             v_mz = masses[v]
             v_rt = apices[v]
             v_h = heights[v]
-            ms2_tol = min(0.01, mass_radius(v_mz, eff, "ms2"))
+            # Uncorrelated leaves use a tight MS2 mass bound (<= 5 mDa) plus
+            # nuclear midpoint caps (1.0055/z vs +H; 2.0110/z vs +H2).
+            ms2_tol = min(0.005, mass_radius(v_mz, eff, "ms2"))
             rt_pad = max(eff.ms2_rt_tolerance, 1.0)
             i0 = int(np.searchsorted(parent_masses, v_mz - 2.03))
             i1 = int(np.searchsorted(parent_masses, v_mz - 0.30, side="right"))
@@ -508,15 +542,21 @@ def _discover_isotope_envelopes(
                 if not (fu.rt_start_seconds - rt_pad <= v_rt <= fu.rt_end_seconds + rt_pad):
                     continue
                 dtol = diff_tolerance(masses[u], pol)
-                eps = min(max(dtol, ms2_tol) / z, 0.006 / z) if z > 1 else max(dtol, ms2_tol)
+                eps = min(max(dtol, ms2_tol) / z, 0.005 / z) if z > 1 else max(dtol, ms2_tol)
                 dm = v_mz - masses[u]
                 band1_lo, band1_hi = (0.9963, 1.0043) if z == 1 else (0.9980, 1.0045)
                 step_v = None
                 dm_err = None
-                if band1_lo / z - eps <= dm <= band1_hi / z + eps:
+                if band1_lo / z - eps <= dm <= min(band1_hi / z + eps, 1.0055 / z):
                     cand_step = step_u + 1
-                    if cand_step == 2 and (v_mz - masses[root_idx]) > 2.0110 / z:
+                    if (root_idx, cand_step) in occupied_steps:
                         continue
+                    if cand_step >= 2:
+                        if (v_mz - masses[root_idx]) > cand_step * 1.0055 / z:
+                            continue
+                        prev2 = root_step_node.get((root_idx, cand_step - 2))
+                        if prev2 is not None and (v_mz - masses[prev2]) > 2.0110 / z:
+                            continue
                     max_r1 = min(1.0, 0.0015 * (z * masses[u]) + 0.35)
                     if v_h > 0.0 and v_h > heights[u] * max_r1:
                         continue
@@ -524,8 +564,14 @@ def _discover_isotope_envelopes(
                     dm_err = abs(dm - C13_DELTA / z)
                 elif 1.9950 / z - eps <= dm <= min(2.0070 / z + eps, 2.0110 / z):
                     cand_step = step_u + 2
-                    if cand_step == 2 and (v_mz - masses[root_idx]) > 2.0110 / z:
+                    if (root_idx, cand_step) in occupied_steps:
                         continue
+                    if cand_step >= 2:
+                        if (v_mz - masses[root_idx]) > cand_step * 1.0055 / z:
+                            continue
+                        prev2 = root_step_node.get((root_idx, cand_step - 2))
+                        if prev2 is not None and (v_mz - masses[prev2]) > 2.0110 / z:
+                            continue
                     if v_h > 0.0 and v_h > heights[u]:
                         continue
                     step_v = cand_step
@@ -543,7 +589,14 @@ def _discover_isotope_envelopes(
                     best_cand = (rank, root_idx, step_v, z, u)
             if best_cand is None:
                 continue
-            _, root_idx, step_v, z, parent_u = best_cand
+            rank, root_idx, step_v, z, parent_u = best_cand
+            slot = (root_idx, step_v)
+            prev_slot = best_leaf_for_slot.get(slot)
+            if prev_slot is None or (rank, -v) > (prev_slot[0], -prev_slot[1]):
+                best_leaf_for_slot[slot] = (rank, v, z, parent_u)
+
+        for (root_idx, step_v), (_, v, z, parent_u) in sorted(best_leaf_for_slot.items()):
+            fv = features[v]
             n_pos = 0
             if (
                 fv.scan_count > 0

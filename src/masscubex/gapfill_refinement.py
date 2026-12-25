@@ -9,7 +9,7 @@ from scipy.signal import find_peaks
 
 from .ms2 import MS2Assignment
 from .measurements import gaussian_similarity_and_fwhm, noise_score_at_apex
-from .summary import _has_continuity_core
+from .summary import _has_continuity_core, _is_noisy_guard
 from .tuning import config_for
 from .mass_tolerance import mass_radius
 
@@ -142,6 +142,10 @@ def refine_measurement(feature, measurement, config):
     feature.fwhm_seconds = float(fwhm)
     feature.noise_score = float(noise_score_at_apex(y, apex))
     measurement.has_continuity_core = bool(_has_continuity_core(y, 3))
+    measurement.noisy_guard = bool(
+        _is_noisy_guard(y, apex, feature.noise_score, config.peak_noise_score_limit)
+    )
+    measurement.jagged_dense = bool(_is_noisy_guard(y, apex, feature.noise_score, 1.5))
     feature.intensity = feature.peak_height if config.quant_method == "peak_height" else area
     feature.ms1_quant_status = "gap_filled" if feature.scan_count else "no_ms1_signal"
     feature.gapfill_status = "peak_bounds" if feature.scan_count > 1 else "single_observation"

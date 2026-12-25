@@ -14,13 +14,16 @@ differential mass tolerances, `n >= 3` shared positive scans, and EIC Pearson
 correlation (default `>= 0.85`; `>= 0.88` for `z > 1`):
 
 - Handles halogenated and sulfur-containing patterns (`Cl`, `Br`, `S`) where
-  `M+1` is weak/absent or `M+2`/`M+4` exceeds `M+0`, keeping `M+0` at the true
-  monoisotopic root and selecting a unique best node per integer step.
-- Rejects `+H2` (`+2.01565 Da`) non-isotope pairs via tight nuclear mass-defect
-  bounds (`1.9950..2.0070 Da` for `+2`, upper search capped below `2.0110/z`)
-  even under wide Q-TOF tolerances.
-- Requires a genuine fractional `+1/z` edge for `z > 1` components so
-  `+2/(z=2)` (`+1.00 Da`) never collides with `z=1` `13C`.
+  `M+1` is weak/absent or `M+2`/`M+4` exceeds `M+0`, peeling independent
+  monoisotopic envelopes within connected components (recovering closely-eluting
+  isomers) and selecting a unique best node per integer step.
+- Rejects `+H2` (`+2.01565 Da`) non-isotope pairs across all steps `>= 2`
+  (`M+0→M+2`, `M+1→M+3`, `M+2→M+4`, ...) via tight nuclear mass-defect bounds
+  (`1.9950..2.0070 Da` for `+2`, 2-step differences capped below `2.0110/z`,
+  cumulative offset capped at `step × 1.0055/z`) even under wide Q-TOF
+  tolerances.
+- Requires a genuine fractional `+1/z` edge in the committed envelope for
+  `z > 1` so `+2/(z=2)` (`+1.00 Da`) never collides with `z=1` `13C`.
 - Because `GroupingSpectra` stores post-noise-filter MS1 centroids while
   `ms2_seeded` features carry raw unfiltered MS1 traces, below-noise `ms2_seeded`
   features with `scan_count >= 3` also check direct trace correlation against
@@ -28,10 +31,12 @@ correlation (default `>= 0.85`; `>= 0.88` for `z > 1`):
 - **Weak `ms2_seeded` leaf absorption**: `ms2_seeded` features with
   `scan_count < 3` (including `scan_count == 0` imputed/absent MS1) that
   co-elute tightly inside an MS1-supported (`>= 3`-scan) parent's bounds within
-  the `+1/z` or `+2/z` nuclear mass-defect band (preserving the strict `+H2`
-  guard and parent intensity dominance) are absorbed strictly as leaf isotope
-  children (`correlation: null`, `shared_scans: 0..2`). Weak leaves never become
-  `M+0` roots, never infer `z > 1`, and never chain to further leaves.
+  the `+1/z` or `+2/z` nuclear mass-defect band (tight `<= 5 mDa` MS2 bound,
+  `+1/z` capped below `1.0055/z` vs `+H`, universal `+H2` guard, unique
+  unoccupied `(root, step)` slot, and parent intensity dominance) are absorbed
+  strictly as leaf isotope children (`correlation: null`, `shared_scans: 0..2`,
+  with Parquet/TSV parity). Weak leaves never become `M+0` roots, never infer
+  `z > 1`, and never chain to further leaves.
 
 ## Stage 2: Adducts, neutral losses and MS2-supported ISF
 

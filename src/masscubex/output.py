@@ -336,6 +336,8 @@ def iter_feature_rows(path):
                         keep_null = (
                             {"parent_ion", "fragment_ion"}
                             if relation["relation"] == "in_source_fragment"
+                            else {"correlation"}
+                            if relation["relation"] == "isotope"
                             else set()
                         )
                         if relation.get("ms2_supported"):

@@ -92,10 +92,10 @@ def _robust_region(intensity, width, fraction, minimum, floor, sigma, dense_scan
         or (m >= 40 and tie_frac >= 0.25)
     )
     if not use_full_bg and m >= 20:
-        # Flat electronic / FT background floor (e.g. tight narrow-spread blank
-        # scans) fails low_tail because bottom-10% sigma collapses below median.
+        # Flat electronic / FT background floor or partial-range dense shot-noise
+        # bins (where sparse high-m/z bins dilute scan-wide density) fail low_tail.
         _, full_sig = _upper_log_mad(pos)
-        if full_sig <= 0.25:
+        if full_sig <= 0.25 or (m >= 100.0 * scale_bins and full_sig <= 0.55):
             use_full_bg = True
     if use_full_bg:
         k0_sig = max(10, int(np.round(50.0 * scale_bins)))
@@ -343,7 +343,7 @@ def _query_thresholds(
     return result
 
 
-def regional_thresholds_with_density(mz, intensity, targets, config):
+def regional_thresholds_with_density(mz, intensity, targets, config, *, dense_scan=None):
     """Evaluate local noise thresholds and return whether the scan is a dense noise carpet."""
     if config.noise_mode == "none":
         return np.full(len(targets), config.min_intensity), False
@@ -354,9 +354,16 @@ def regional_thresholds_with_density(mz, intensity, targets, config):
         if config.noise_estimator == "clipped"
         else 0
     )
-    dense_scan = (
-        bool(_scan_is_dense(mz, intensity, float(config.noise_window_da))) if mode == 2 else False
-    )
+    if dense_scan is None:
+        dense_scan = (
+            bool(_scan_is_dense(mz, intensity, float(config.noise_window_da)))
+            if mode == 2
+            else False
+        )
+    else:
+        dense_scan = bool(dense_scan) and mode == 2
+    if len(targets) == 0:
+        return np.empty(0, dtype=np.float64), dense_scan
     thresholds = _query_thresholds(
         mz,
         intensity,
