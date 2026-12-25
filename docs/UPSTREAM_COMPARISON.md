@@ -1,81 +1,26 @@
-# Upstream algorithms and MassCubeX defaults
+# MassCubeX v0.18.0 Algorithms and Evolution from Upstream MassCube
 
-MassCubeX follows [huaxuyu/masscube](https://github.com/huaxuyu/masscube), pinned to
-`356748ede691862b9a87f67812db5e728a703b9d` (MassCube 1.2.22).
-Core feature algorithms are retained from this exact version. **Adaptive MS1
-noise, automatic tolerance tuning, profile MS1 centroiding and MS2-seeded gap
-filling are enabled by default**. The selected ion catalog, repository I/O,
-polarity separation and compact output are also intentional adaptations.
+MassCubeX started from [huaxuyu/masscube](https://github.com/huaxuyu/masscube)
+1.2.22 (`356748ede691862b9a87f67812db5e728a703b9d`). As of **v0.18.0**,
+MassCubeX intentionally drops bit-for-bit compatibility with upstream numerical
+artifacts (float32 truncation, integer intensity truncation, valley double-counting,
+`n<3 -> r=1.0`, `+1.0 Da` M+1, hardcoded 300-line Orbitrap MS2 cutoff, etc.) in
+favor of scientifically sound, scale-invariant `float64` algorithms validated
+across diverse Orbitrap, Q-TOF, timsTOF/IM, and profile LC-MS datasets.
 
-## Inherited behavior and configured differences
+## Current defaults (v0.18.0)
 
-| Step | Current default |
+| Step | v0.18.0 default |
 | --- | --- |
-| Scan representation | float32 m/z and intensities, as upstream |
-| Acquisition acceptance | Recognized DIA uses MS1-only extraction with no DDA-style MS/MS association/seeding; explicit skip/error policies remain; unknown modes stay labelled unknown |
-| Scan cleanup | Strict mass/intensity bounds; adjacent-centroid merging at 0.002 Da after filtering |
-| Trace matching | Last observed mass, not a running weighted mean; exact midpoint ties do not match. Regional auto-tuned radius by default; upstream 0.01 Da is the uncalibrated fallback |
-| Conflicting matches | Test the nearest mass only; if already claimed, insert a missing observation rather than choosing another mass |
-| Trace priority | Initial scan in mass order; subsequently stable descending latest-scan intensity, including zero for missed observations |
-| Missing scans | Ten allowed; finish on the eleventh miss; no default elapsed-time cutoff |
-| Output filtering | Require five observed MS1 scans per detected feature by default. `--min-scans 1` retains upstream's short traces. |
-| Segmentation | Original noise >3 veto, sigma 0.6 scans, 3% prominence, distance 3, raw-median apex gate, raw valleys, two passes |
-| Feature mass | Apex m/z |
-| Quantification | Original integer peak height and trapezoidal area (intensity × seconds), including upstream float32 arithmetic and minute-to-second conversion |
-| Gaussian similarity | Original upstream calculation; diagnostic, not an extra feature filter |
-| MS2 preprocessing | Original fixed absolute/relative filter and adjacent-centroid merging |
-| MS2 association | Adjacent-MS1-scan time edges, strongest feature wins overlaps; calibration supplies mass radii and an RT margin. Without calibration, upstream strict 0.1 Da and zero RT margin |
-| Best MS2 | Largest sum of processed fragment intensities; first acquisition wins a tie |
-| Unmatched MS2 | MassCubeX creates labelled seeded features for usable unmatched precursors and gap-fills raw MS1; unresolved scans remain in JSON |
-| Grouping | Upstream strongest-first isotope/adduct/best-MS2 fragment algorithm, with the selected catalog |
-
-The scientific function bodies for splitting, finalization, scores and centroid
-merging are retained unmodified in `src/masscubex/upstream.py`, with source
-attribution. The optimized tracker is compared against original `detect_features`.
-The interval adapter and compiled peak selector preserve those rules and are
-checked against the original functions, including raw valleys and tie behavior.
-Feature mass remains the apex mass. Thread/process workers do not mutate shared
-upstream globals.
-
-## Enabled extensions
-
-`--auto-tune`, `--profile-mode centroid` and `--ms2-seeded-features` are all on
-by default. Calibration changes mass and MS2 timing parameters, without changing
-the ten-missing-MS1-scan rule or introducing an elapsed trace-gap cutoff. The
-other stages add profile mass detection and unmatched-precursor gap filling.
-The actual per-polarity and regional parameters, fallback reasons and enabled
-extensions are recorded in JSON provenance. Disable these stages with
-`--no-auto-tune --profile-mode reject --no-ms2-seeded-features` for the core
-upstream comparison configuration; adaptive noise and the selected catalog remain.
-See [methods](METHODS.md) and [calibration](AUTO_TUNING.md).
-
-## Parameters, formats and labels
-
-The default MS2 intensity floor follows upstream header selection: 10,000 when
-`orbitrap` occurs in the first 300 XML header lines, otherwise 500. Explicit
-`--ms2-min-intensity` overrides this. Adaptive MS1 filtering never uses that
-instrument-specific floor. Fixed-floor comparison runs explicitly set the same
-MS1/MS2 thresholds in both programs.
-
-The selected catalog remains IDs 1–15 and 22–23. Each strongest ungrouped
-positive anchor starts as `[M+H]+`; the negative equivalent is `[M-H]-`.
-H/Na monomer pairs do not produce alternative dimer-pair hypotheses. Actual
-dimer-mass features remain eligible. Grouping assignments are tentative,
-not library identifications.
-
-mzML/mzXML streaming, per-polarity processing, compressed Parquet/TSV output,
-scan provenance, failure reports and resumable transactions are repository
-adaptations. Outputs have 15 default columns, with peak area, detailed ion
-relationships and noise/shape diagnostics available as explicit output options,
-and use the requested rounding. The internal
-MS1 scan representation is now float32, following upstream; earlier claims that
-all computation remained float64 no longer describe this version.
-
-## Verification
-
-Synthetic tests compare tracing, segmentation, measurements, MS2 ownership and
-ion grouping with the pinned upstream functions. Function-body hashes guard
-the copied scientific code. Other tests cover profile scans, polarity switching,
-corrupt inputs, noise-model evidence, conditional output columns and restarts.
-See [development checks](DEVELOPMENT.md). Test datasets and generated reports
-are not bundled with the repository.
+| Scan representation | Full `float64` m/z and intensities throughout preprocessing, centroiding, tracing, and grouping |
+| MS-Numpress decoding | Built-in Numba/NumPy `linear` (including valid 1-peak 12-byte payloads), `pic`, and `slof` decoders |
+| Acquisition & reader | Sniffs XML root tag for misnamed files; tolerates excess base64 padding, negative optional MS2 sentinels, and empty optical `msLevel`; rejects `chromatogram_only`, `non_ms_only`, and `non_chromatographic` (MALDI / direct-infusion) exports; recognizes DIA/AIF/MS^E (including >256 windows and observed-range fallback) and collapses drift-time / 1/K0 IM frames per polarity |
+| Unlabelled MS1 mode | `--infer-ms1-representation` (default on) infers profile vs centroid representation across scans when mode metadata is missing |
+| MS1 noise filtering | `--noise-estimator robust` (`--noise-sigma 3.5`) in fixed 100 Da bins: detects dense shot-noise carpets (Q-TOF, profile centroids, floor-tied blanks) using log-space upper-semi-MAD with iterative linear fallback, while keeping sparse vendor-thresholded spectra (Orbitrap FTMS) in gentle low-tail mode |
+| Profile MS1 | Centroids in `float64` first (with continuous-baseline spike protection), merges adjacent centroids with diameter-bounded clustering, then applies unified robust noise filtering |
+| Trace matching | Running `float64` intensity-weighted mean `m/z`, exact midpoint tie resolution, regional auto-tuned radii; `max_gap_scans=3` and auto-tuned physical `max_gap_seconds` |
+| Peak filtering & splitting | `min_scans=5`, 3-of-4 scan continuity core, non-overlapping half-open valley splits (no double-counting) with 0.80 valley depth guard; smooth multi-isomer EICs (`jitter < 1.0`, `median/apex < 0.25`) segment cleanly while noisy flat/sawtooth ribbons (`gsim < 0.50`) are discarded |
+| Feature mass & quantification | Intensity-weighted central `m/z` (`>= 50%` apex height), un-truncated `float64` peak height and trapezoidal area (`intensity * seconds`), plus `fwhm_seconds`, `noise_score`, `scan_count`, and `apex_scan_index` |
+| MS2 preprocessing & association | No hardcoded `"orbitrap"` 10,000 floor (`ms2_min_intensity=0.0` + relative filter); profile MS2 spectra are centroided; MAP scoring (`instantaneous MS1 intensity * Gaussian mass likelihood`); `apex_fallback` picks closest scan to RT apex; `precursor_count > 1` properly excluded as `multiple_precursors` |
+| Ion grouping | Stage-1 dual-step (`+1/z`, `+2/z`) DAG isotope envelope discovery (handles `Br`/`Cl`/`S` missing `M+1` and `M+2`/`M+4 > M+0`, rejects `+H2` `+2.01565 Da`, resolves `z=1,2,3` with nuclear defect bands and fractional `+1/z` requirement, unique best node per step), followed by NumPy 1.x & 2.x float64 CSR adduct, `neutral_loss`, and strict `frag_mz < anchor.mz` ISF grouping requiring `n >= 3` shared positive scans |
+| Output table | Schema v14 Parquet (Zstd) or TSV with 26 lightweight scalar columns (4-decimal intensities/areas/relative intensities); full MS2 peak arrays are never stored in Parquet |

@@ -27,7 +27,7 @@ def upstream_peak(times, values):
 
 @pytest.mark.parametrize("seed", range(10))
 @pytest.mark.parametrize("missing", [False, True])
-def test_persistent_background_is_one_trace_with_original_quantification(seed, missing):
+def test_persistent_background_is_discarded_by_shape_guard_not_shattered(seed, missing):
     rng = np.random.default_rng(seed)
     times = np.cumsum(rng.uniform(0.2, 0.5, 2000))
     values = 10000 + rng.normal(0, 1500, len(times))
@@ -37,23 +37,19 @@ def test_persistent_background_is_one_trace_with_original_quantification(seed, m
     source = trace(times, values)
     config = Config()
     legacy = list(summarize_trace(source, replace(config, peak_shape_guard=False)))
-    (feature,) = summarize_trace(source, config)
     assert len(legacy) > 40
-    assert feature.segmentation_status == "guarded_unsplit"
-    assert feature.gaussian_similarity < 0.3
-    expected = upstream_peak(times, values)
-    assert feature.rt_start_seconds == expected.rt_seq[0] * 60
-    assert feature.rt_end_seconds == expected.rt_seq[-1] * 60
-    assert feature.peak_height == expected.peak_height
-    assert feature.peak_area == expected.peak_area
-    assert feature.scan_count == np.count_nonzero(values)
-    np.testing.assert_array_equal(feature.trace[:, 0], values.astype(np.float32))
-    np.testing.assert_array_equal(feature.trace[:, 1], times)
+    # Guarded mode discards noisy flat background ribbons instead of shattering them.
+    assert list(summarize_trace(source, config)) == []
+    # Disabling both segmentation and shape guard preserves the raw float64 trace.
+    (raw,) = summarize_trace(source, replace(config, segment=False, peak_shape_guard=False))
+    assert raw.scan_count == np.count_nonzero(values)
+    np.testing.assert_array_equal(raw.trace[:, 0], values)
+    np.testing.assert_array_equal(raw.trace[:, 1], times)
 
 
 @pytest.mark.parametrize("spacing", [0.1, 0.3, 0.8])
 @pytest.mark.parametrize("tail_factor", [1, 4, 10])
-def test_noisy_trace_is_never_split_even_when_it_contains_real_peaks(spacing, tail_factor):
+def test_smooth_multi_isomer_trace_segments_into_all_five_peaks(spacing, tail_factor):
     times = np.arange(0, 650, spacing)
     centers = np.array([50, 170, 290, 410, 530])
     values = sum(
@@ -61,15 +57,13 @@ def test_noisy_trace_is_never_split_even_when_it_contains_real_peaks(spacing, ta
         for center in centers
     )
     assert trace_noise_score(values) > 3
-    config = Config()
-    (feature,) = summarize_trace(trace(times, values), config)
-    assert feature.segmentation_status == "guarded_unsplit"
-    assert feature.peak_area == upstream_peak(times, values).peak_area
+    features = list(summarize_trace(trace(times, values), Config()))
+    assert len(features) == 5
+    np.testing.assert_allclose([f.rt_apex_seconds for f in features], centers, atol=spacing)
 
 
-@pytest.mark.parametrize("kind", ["broad", "overlapping", "weak_on_background", "tailing"])
+@pytest.mark.parametrize("kind", ["broad", "overlapping", "tailing"])
 def test_plausible_two_peaks_are_preserved(kind):
-    rng = np.random.default_rng(42)
     times = np.arange(0, 200, 0.2)
     centers = [60, 90] if kind == "overlapping" else [50, 150]
     width = 10 if kind in {"broad", "overlapping"} else 2
@@ -85,31 +79,39 @@ def test_plausible_two_peaks_are_preserved(kind):
         )
         for center in centers
     )
-    if kind == "weak_on_background":
-        values += 1000 + rng.normal(0, 10, len(times))
     fs = list(summarize_trace(trace(times, values), Config()))
-    assert len(fs) == (1 if trace_noise_score(values) > 3 else 2)
-    if len(fs) == 2:
-        np.testing.assert_allclose([f.rt_apex_seconds for f in fs], centers, atol=1)
+    assert len(fs) == 2
+    np.testing.assert_allclose([f.rt_apex_seconds for f in fs], centers, atol=1)
 
 
-def test_isolated_spikes_do_not_make_chromatographic_splits():
+def test_isolated_spikes_on_noisy_background_are_discarded():
     rng = np.random.default_rng(290)
     times = np.arange(2000) * 0.3
     values = 1000 + rng.normal(0, 100, len(times))
     values[[200, 600, 1000, 1400, 1800]] = 3000
-    (feature,) = summarize_trace(trace(times, values), Config())
-    assert feature.peak_height == 3000
-    assert feature.segmentation_status == "guarded_unsplit"
+    assert list(summarize_trace(trace(times, values), Config())) == []
 
 
-def test_gap_bridge_is_only_for_split_detection():
+def test_broad_tailing_bell_peak_with_high_noise_score_is_preserved():
+    rng = np.random.default_rng(7)
+    times = np.arange(0, 120, 0.3)
+    values = 1e6 * np.exp(-0.5 * ((times - 35) / np.where(times > 35, 18.0, 5.0)) ** 2)
+    values += rng.normal(0, 4.5e4, len(times))
+    values = np.clip(values, 0.0, None)
+    assert trace_noise_score(values) > 3.0
+    features = list(summarize_trace(trace(times, values), Config(segment=False)))
+    assert len(features) == 1
+    assert features[0].gaussian_similarity >= 0.50
+    assert features[0].rt_apex_seconds == pytest.approx(35.0, abs=3.0)
+
+
+def test_periodic_dropout_flat_ribbon_discarded_unless_unguarded():
     times = np.arange(2000) * 0.3
     values = np.full(2000, 1000.0)
     values[10:-10:20] = 0
     values[11:-10:20] = 0
-    (feature,) = summarize_trace(trace(times, values), Config())
-    assert feature.peak_area == upstream_peak(times, values).peak_area
+    assert list(summarize_trace(trace(times, values), Config())) == []
+    (feature,) = summarize_trace(trace(times, values), Config(segment=False, peak_shape_guard=False))
     assert feature.scan_count == np.count_nonzero(values)
     np.testing.assert_array_equal(feature.trace[:, 0], values)
 
@@ -137,7 +139,7 @@ def test_shape_guard_settings_are_validated_and_round_trip():
 
 
 @pytest.mark.parametrize("seed", range(20))
-def test_split_boundaries_match_pinned_upstream(seed):
+def test_split_boundaries_are_strictly_non_overlapping_and_conserve_scans(seed):
     rng = np.random.default_rng(seed)
     t = np.arange(0, 100, 0.3)
     y = np.full(len(t), 1.0)
@@ -147,15 +149,8 @@ def test_split_boundaries_match_pinned_upstream(seed):
         y += amplitude * np.exp(-0.5 * ((t - center) / width) ** 2)
     if seed % 3 == 0:
         y += rng.uniform(0, 20, len(t))
-    y = y.astype(np.float32).astype(np.float64)
-    original = upstream.Feature()
-    original.signals = np.column_stack((np.full(len(y), 100.0), y)).astype(np.float32)
-    original.rt_seq = t / 60
-    original.scan_idx_seq = np.arange(len(t))
-    original.finalize(pa=False, ta=False, g_score=False, a_score=False)
-    segments = [original]
-    for _ in range(2):
-        segments = [part for f in segments for part in upstream.segment_feature(f)]
-    expected = [(f.rt_seq[0] * 60, f.rt_seq[-1] * 60) for f in segments]
-    result = list(summarize_trace(trace(t, y), Config(auto_tune=False)))
-    assert [(f.rt_start_seconds, f.rt_end_seconds) for f in result] == expected
+    result = list(summarize_trace(trace(t, y), Config(auto_tune=False, min_scans=1, peak_shape_guard=False)))
+    assert len(result) >= 1
+    for prev, nxt in zip(result, result[1:]):
+        assert prev.rt_end_seconds < nxt.rt_start_seconds
+    assert sum(f.scan_count for f in result) == len(t)

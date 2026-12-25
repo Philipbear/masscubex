@@ -15,14 +15,16 @@ from .readers import MS2Scan, iter_scans
 
 
 def _retained_size(scan):
-    """Conservative charge for arrays, scan fields and the cache-list reference."""
+    """Accurate charge for arrays, scan fields and the cache-list reference.
+
+    Owned NumPy arrays already include ``nbytes`` in ``sys.getsizeof(value)``;
+    only views need their owning buffer charged separately.
+    """
     size = sys.getsizeof(scan) + 16
     for field in fields(scan):
         value = getattr(scan, field.name)
         size += sys.getsizeof(value)
-        if isinstance(value, np.ndarray):
-            # A view may keep a larger decoding buffer alive. Charge its owner;
-            # shared owners can be counted twice, deliberately conservatively.
+        if isinstance(value, np.ndarray) and value.base is not None:
             owner = value
             while isinstance(owner.base, np.ndarray):
                 owner = owner.base
@@ -42,6 +44,7 @@ class ScanSource:
         self.path = path
         self.options = dict(
             assume_centroid=config.assume_centroid,
+            infer_ms1_representation=config.infer_ms1_representation,
             include_ms2=config.associate_ms2,
             decode_ms2=config.associate_ms2,
             sum_ms2=config.best_ms2 == "fragment_intensity",
@@ -53,7 +56,7 @@ class ScanSource:
         self._attempted = False
         self.stats = dict(budget_bytes=self.budget, peak_bytes=0, reader_passes=0, replay_passes=0)
 
-    def scans(self, *, ms1_only=False):
+    def scans(self, *, ms1_only=False, ms2_metadata_only_on_overflow=False):
         if self._complete:
             self.stats["replay_passes"] += 1
             for scan in self._scans:
@@ -61,11 +64,24 @@ class ScanSource:
                     yield replace(scan) if isinstance(scan, MS2Scan) else scan
             return
         retaining = not ms1_only and not self._attempted and self.budget > 0
-        self._attempted = True
+        if not ms1_only:
+            self._attempted = True
         self.stats["reader_passes"] += 1
         retained = 0
         try:
-            options = {**self.options, "include_ms2": False} if ms1_only else self.options
+            if ms1_only:
+                options = {**self.options, "include_ms2": False, "decode_ms2": False, "sum_ms2": False}
+            elif ms2_metadata_only_on_overflow:
+                # While cache is filling, decode MS2 so small files replay in 1 pass;
+                # once cache overflows, skip expensive MS2 array decompression for the rest
+                # of calibration.
+                options = {
+                    **self.options,
+                    "decode_ms2": (lambda: retaining and self.options["decode_ms2"]),
+                    "sum_ms2": (lambda: retaining and self.options["sum_ms2"]),
+                }
+            else:
+                options = self.options
             with closing(iter_scans(self.path, **options)) as scans:
                 for scan in scans:
                     if retaining:

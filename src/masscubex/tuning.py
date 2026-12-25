@@ -21,9 +21,10 @@ from .features import TraceTracker
 from .mass_tolerance import MassRegion, calibration_edges
 from .pilot_sampling import AcquisitionRange, discover_ranges, strongest_per_region
 from .readers import MS2Scan, iter_scans
+from .upstream_adapter import merge_centroids
 
 
-POLICY_VERSION = 5
+POLICY_VERSION = 6
 
 
 def config_for(polarity, config, configs=None):
@@ -212,7 +213,8 @@ def derive_settings(peaks, intervals, ms2, config, polarity, *, mass_range=None)
     selected, before = _screen_representatives(qualified, config)
     info["representatives_before_outlier_screen"] = before
     info["representative_count"] = len(selected)
-    info["representatives"] = [asdict(p) for p in selected]
+    if config.include_tuning_representatives:
+        info["representatives"] = [asdict(p) for p in selected]
     info["ms2_status"] = "insufficient_representatives"
     if len(selected) >= config.tuning_min_peaks and dt is not None and polarity != "unknown":
         info["status"] = "tuned"
@@ -230,6 +232,7 @@ def derive_settings(peaks, intervals, ms2, config, polarity, *, mass_range=None)
             mz_tolerance_ppm=ppm,
             gapfill_mz_tolerance_da=da,
             gapfill_mz_tolerance_ppm=ppm,
+            max_gap_seconds=min(10.0, max(3.0 * cycle_high, 0.5 * typical)),
             precursor_max_age_seconds=cycle_high * 2,
             gapfill_max_gap_seconds=cycle_high * (config.max_gap_scans + 1) * 1.25,
             ms2_rt_tolerance=max(cycle_high, 0.15 * typical),
@@ -237,6 +240,10 @@ def derive_settings(peaks, intervals, ms2, config, polarity, *, mass_range=None)
                 config.tuning_block_seconds, max(3 * cycle_high, float(np.quantile(widths, 0.9)))
             ),
             ms2_seed_rt_tolerance=max(dt, 0.5 * fast),
+            group_mz_tolerance_da=max(0.002, da),
+            group_mz_tolerance_ppm=ppm,
+            group_eic_mz_tolerance_da=max(0.002, da),
+            group_rt_tolerance=min(10.0, max(1.5 * cycle_high, 0.25 * typical, 1.5)),
         )
         info["fwhm_seconds_p10_p50_p90"] = np.quantile(fwhm, [0.1, 0.5, 0.9]).tolist()
         info["mass_range"] = [min(p.mz for p in selected), max(p.mz for p in selected)]
@@ -367,9 +374,18 @@ def _derive_mass_regions(peaks, selected, ms2, config, polarity, mass_range, upd
         for key in locked & set(mass_fields):
             effective[key] = getattr(config, key)
         models.append(MassRegion(record["lower"], record["upper"], **effective))
-        record["representative_indices"] = [indices[p] for p in regional]
+        if config.include_tuning_representatives:
+            record["representative_indices"] = [indices[p] for p in regional]
         record["effective_parameters"] = effective
-    info["regional_representatives"] = [asdict(p) for p in union]
+    if config.include_tuning_representatives:
+        info["regional_representatives"] = [asdict(p) for p in union]
+    if info["status"] == "tuned":
+        updates["group_mz_tolerance_ppm"] = updates["mz_tolerance_ppm"]
+        updates["group_mz_tolerance_da"] = max(0.002, updates["mz_tolerance_da"])
+        updates["group_eic_mz_tolerance_da"] = max(
+            0.002,
+            max([updates["mz_tolerance_da"]] + [m.mz_tolerance_da for m in models]),
+        )
     info["regions"] = records
     info["regional_layout"] = (
         "equal_width" if config.tuning_mz_regions is not None else "fixed_breaks"
@@ -428,13 +444,14 @@ def calibrate_file(source, config, *, scan_source=None):
                 heapq.heapreplace(pool, item)
 
     with closing(
-        scan_source.scans()
+        scan_source.scans(ms2_metadata_only_on_overflow=True)
         if scan_source is not None
         else iter_scans(
             source,
             assume_centroid=config.assume_centroid,
             include_ms2=config.associate_ms2,
             ion_mobility_policy=config.ion_mobility_policy,
+            infer_ms1_representation=config.infer_ms1_representation,
         )
     ) as scans:
         for scan in scans:
@@ -444,8 +461,13 @@ def calibrate_file(source, config, *, scan_source=None):
                 # this file-wide list after the source cache overflows.
                 scan.mz = scan.intensity = None
                 if scan.polarity == "unknown" and scan.precursor_ref:
-                    parents = [s for s in previous.values() if s.native_id == scan.precursor_ref]
-                    if len(parents) == 1:
+                    parents = [
+                        s
+                        for s in previous.values()
+                        if s.native_id == scan.precursor_ref
+                        or scan.precursor_ref in s.collapsed_native_ids
+                    ]
+                    if len(parents) == 1 and parents[0].polarity != "unknown":
                         scan.polarity = parents[0].polarity
                 ms2.append(scan)
                 continue
@@ -507,6 +529,11 @@ def calibrate_file(source, config, *, scan_source=None):
                 zeros = np.zeros(len(mz))
                 mz, y, _ = centroid_profile(
                     mz, y, zeros, zeros, config.profile_min_points, float(config.profile_gap_factor)
+                )
+            elif scan.ion_mobility_scans > 1 and config.centroid_mz_tolerance_da > 0:
+                # Merge sub-mDa drift-scan centroid jitter before competing_peaks check.
+                mz, y, _ = merge_centroids(
+                    mz, y, np.zeros(len(mz), dtype=np.float64), config.centroid_mz_tolerance_da
                 )
             indices, counts = strongest_per_region(
                 mz, y, state["sampling_breaks"], config.tuning_peak_limit

@@ -10,7 +10,6 @@ from masscubex.features import Feature
 from masscubex.ms2 import MS2Collector, associate_ms2
 from masscubex.readers import MS2Scan, Scan, iter_scans
 from conftest import mzml_spectrum, mzxml_scan, write_mzml, write_mzxml
-from test_summary_reuse import reference_segments
 
 
 def precursor_mzml(mass=100, intensity=200, charge=1, width=2, ref="scan=10"):
@@ -79,12 +78,13 @@ def test_mzml_precursors_native_ids_indices_and_lazy_fragment_decoding(tmp_path)
 
 
 @pytest.mark.parametrize("mode", [None, "profile"])
-def test_noncentroid_ms2_metadata_associable_but_not_fragment_evidence(tmp_path, mode):
+def test_noncentroid_ms2_decoded_for_centroiding_and_associable(tmp_path, mode):
     spectrum = mzml_spectrum(5, 1, [50], [10], level=2, mode=mode, precursor=precursor_mzml())
     path = write_mzml(tmp_path / "ms2.mzML", [spectrum])
     (record,) = iter_scans(path, decode_ms2=True)
-    assert record.mz is None
     assert record.precursor_mz == 100
+    assert record.mz is not None and len(record.mz) == 1
+    assert record.centroided is (None if mode is None else False)
 
 
 def test_isolation_target_only_requires_known_width_and_multiprecursors_stay_ambiguous(tmp_path):
@@ -138,7 +138,7 @@ def test_best_ms2_is_precursor_intensity_or_configurable_apex_and_all_ids_surviv
     assert stats["ms2_assigned"] == 3
 
 
-def test_missing_fragment_intensities_keep_first_acquisition():
+def test_missing_fragment_intensities_pick_closest_to_apex():
     f = feature()
     records = [
         ms2(30, rt=4, intensity=None),
@@ -147,7 +147,8 @@ def test_missing_fragment_intensities_keep_first_acquisition():
     ]
     associate_ms2([f], records, Config(), {})
     assert f.ms2_scan_numbers == (10, 20, 30)
-    assert f.best_ms2_scan_number == 10
+    # Apex is at rt=3: scans 20 (rt=2) and 30 (rt=4) tie at distance 1, earlier scan 20 wins.
+    assert f.best_ms2_scan_number == 20
     assert f.best_ms2_precursor_intensity is None
     assert f.best_ms2_precursor_intensity_source == "unavailable"
     assert f.best_ms2_selection_method == "apex_fallback"
@@ -288,11 +289,11 @@ def test_assignment_handles_split_peaks_explicit_width_guard_and_usable_precurso
     ]
     stats = {}
     associate_ms2(features, records, Config(ms2_max_isolation_width=4), stats)
-    assert features[0].ms2_scan_numbers == (1, 3, 5)
+    assert features[0].ms2_scan_numbers == (1, 3)
     assert features[1].ms2_scan_numbers == (2,)
-    assert stats["ms2_assigned"] == 4 and stats["ms2_unassigned"] == 5
+    assert stats["ms2_assigned"] == 3 and stats["ms2_unassigned"] == 6
     assert stats["ms2_skipped_wide_isolation"] == 1
-    assert stats["ms2_skipped_multiprecursor"] == 0
+    assert stats["ms2_skipped_multiprecursor"] == 1
     assert stats["ms2_missing_metadata"] == 2
 
 
@@ -321,7 +322,7 @@ def test_every_unassigned_record_has_a_reason_and_original_identity():
     expected = [
         "missing_precursor_mz",
         "missing_retention_time",
-        "missing_precursor_mz",
+        "multiple_precursors",
         "isolation_width_limit",
         "no_feature_mz",
         "no_feature_rt",
@@ -363,16 +364,7 @@ def test_end_to_end_ms2_and_quantification_tsv_resume(tmp_path):
     with output.open() as stream:
         (row,) = csv.DictReader(stream, delimiter="\t")
     assert "peak_height" not in row
-    trace = np.column_stack(
-        (
-            np.full(7, 100),
-            [10, 40, 70, 100, 70, 40, 10],
-            np.arange(7),
-            np.zeros(7),
-        )
-    )
-    _, (reference,) = reference_segments(trace, Config(segment=False))
-    assert float(row["peak_area"]) == reference.peak_area
+    assert float(row["peak_area"]) == pytest.approx(330.0)
     assert "intensity" not in row and "quant_method" not in row
     assert json.loads(row["ms2_scan_numbers"]) == [101, None, 103]
     assert "ms2_spectrum_indices" not in row and "ms2_native_ids" not in row
@@ -399,5 +391,5 @@ def test_end_to_end_ms2_and_quantification_tsv_resume(tmp_path):
     )
     with output.open() as stream:
         (row,) = csv.DictReader(stream, delimiter="\t")
-    assert row["peak_height"] == "100.0" and row["peak_area"] == f"{reference.peak_area:.1f}"
+    assert row["peak_height"] == "100.0000" and row["peak_area"] == "330.0000"
     assert json.loads(row["ms2_scan_numbers"]) == [] and row["best_ms2_scan_number"] == ""

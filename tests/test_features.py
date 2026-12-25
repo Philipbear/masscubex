@@ -7,7 +7,6 @@ from masscubex.config import Config
 from masscubex.features import TraceTracker, summarize_trace
 from masscubex.pipeline import extract_features
 from masscubex.readers import Scan
-from test_summary_reuse import reference_segments
 
 
 def scan(rt, intensities, mz=None, polarity="positive"):
@@ -17,14 +16,15 @@ def scan(rt, intensities, mz=None, polarity="positive"):
     return Scan(rt, mz[keep], intensities[keep], polarity)
 
 
-def test_apex_mass_and_area_use_original_samples_and_seconds():
+def test_weighted_central_mass_and_area_use_float64_and_seconds():
     config = Config(min_scans=3, noise_mode="none", segment=False)
     scans = [scan(t, [v], [100 + d]) for t, v, d in [(0, 10, 0), (2, 20, 0.001), (5, 10, 0)]]
     (feature,) = extract_features(scans, config)
-    assert feature.mz == float(np.float32(100.001))  # Apex mass, not a weighted average.
+    # All 3 scans are >= 50% of apex height (20): (10*100 + 20*100.001 + 10*100) / 40 = 100.0005.
+    assert feature.mz == pytest.approx(100.0005, abs=1e-12)
     assert feature.rt_apex_seconds == 2
-    assert feature.peak_height == 20
-    assert feature.peak_area == 75
+    assert feature.peak_height == 20.0
+    assert feature.peak_area == 75.0
     assert feature.scan_count == 3
 
 
@@ -58,7 +58,8 @@ def test_claimed_nearest_peak_does_not_fall_back_to_second_choice():
     features = list(extract_features(scans, config))
     assert len(features) == 1
     assert features[0].scan_count == 2
-    assert features[0].mz == float(np.float32(100.001))
+    # Intensity-weighted m/z: (100*100.0 + 200*100.001) / 300 = 100.000666666...
+    assert features[0].mz == pytest.approx((100 * 100.0 + 200 * 100.001) / 300.0, abs=1e-12)
 
 
 def test_ppm_tolerance_and_da_floor():
@@ -67,18 +68,20 @@ def test_ppm_tolerance_and_da_floor():
     )
     scans = [scan(0, [10, 20], [100, 1000]), scan(1, [10, 20], [100.002, 1000.008])]
     (feature,) = extract_features(scans, config)
-    assert feature.mz == 1000.0  # Equal heights keep the first apex.
+    assert feature.mz == pytest.approx(1000.004, abs=1e-12)
+    assert feature.rt_apex_seconds == 0.0  # Equal heights keep the first apex.
 
 
-def test_segment_two_peaks_uses_original_integer_area_per_segment():
+def test_segment_two_peaks_uses_non_overlapping_float64_area_per_segment():
     config = Config(min_scans=3, noise_mode="none", peak_prominence=0.1)
     y = np.array([1, 5, 15, 30, 15, 5, 2, 5, 15, 40, 15, 5, 1.0])
     trace = np.column_stack((np.full(len(y), 100.0), y, np.arange(len(y)), np.zeros(len(y))))
     features = list(summarize_trace(trace, config))
     assert len(features) == 2
     assert [f.rt_apex_seconds for f in features] == [3, 9]
-    _, reference = reference_segments(trace, config)
-    assert [f.peak_area for f in features] == [p.peak_area for p in reference]
+    # Half-open split at valley index 6: [0:6) -> area 68.0, [6:13) -> area 81.5 (no valley double-count).
+    assert [f.peak_area for f in features] == pytest.approx([68.0, 81.5])
+    assert sum(f.scan_count for f in features) == len(y)
 
 
 def test_array_pool_growth_and_recycling():

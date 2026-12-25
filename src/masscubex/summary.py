@@ -1,8 +1,13 @@
-"""MassCube trace rules using intervals instead of temporary feature objects.
+"""Float64 chromatographic trace segmentation and feature summarization.
 
-The scientific functions and NumPy arithmetic are unchanged. Intervals avoid
-deep copies, repeated parent measurements and peak-shape arrays that extraction
-never consumes. Source functions remain pinned in upstream.py.
+Improvements over legacy MassCube 1.2.22 summarization:
+- Full float64 m/z, height and trapezoidal area (no float32 or int() truncation).
+- Intensity-weighted central m/z over scans >= 50% of apex height.
+- Non-overlapping half-open valley splits (eliminates valley double-counting).
+- Valley depth guard preventing over-splitting on shallow baseline ripples.
+- 3-of-4 scan continuity core (when min_scans >= 3) rejecting scattered shot noise.
+- Sawtooth / flat-bleed discard when peak_shape_guard=True, noise_score > limit
+  and gaussian_similarity < 0.50 (preserves high-Gaussian tailing metabolites).
 """
 
 from functools import lru_cache
@@ -10,20 +15,24 @@ from functools import lru_cache
 import numpy as np
 from numba import njit
 from scipy.ndimage import gaussian_filter1d
+from scipy.signal import find_peaks
 
 try:
     from scipy.ndimage import _filters, _nd_image
 except ImportError:  # Future SciPy versions may reorganize private helpers.
     _filters = _nd_image = None
 
-from . import upstream
 from .chromatograms import select_peaks
-from .measurements import gaussian_similarity, integrated_area, noise_score_at_apex
+from .measurements import (
+    gaussian_similarity_and_fwhm,
+    integrated_area_seconds,
+    noise_score_at_apex,
+)
 
 
 @lru_cache(maxsize=128)
 def gaussian_weights(sigma):
-    """Same NumPy weight construction as scipy.ndimage's order-zero kernel."""
+    """Order-zero Gaussian kernel matching scipy.ndimage.gaussian_filter1d."""
     radius = int(4.0 * sigma + 0.5)
     weights = np.ascontiguousarray(_filters._gaussian_kernel1d(sigma, 0, radius)[::-1])
     weights.flags.writeable = False
@@ -31,35 +40,29 @@ def gaussian_weights(sigma):
 
 
 def smooth_padded(values, weights):
-    """Call the same SciPy C kernel, retaining platform-specific accumulation."""
+    """Apply cached 1-D correlation on zero-padded float64 signal."""
     signal = np.empty(len(values) + 2, dtype=np.float64)
     signal[0] = signal[-1] = 0.0
     signal[1:-1] = values
-    result = np.empty(len(signal))
+    result = np.empty(len(signal), dtype=np.float64)
     _nd_image.correlate1d(signal, weights, 0, result, 2, 0.0, 0)
     return result
 
 
 @njit(cache=True, nogil=True)
-def _select_raw_peaks(values, smooth, distance, prominence, float32_values):
-    """Select smoothed peaks and apply the unchanged raw-intensity median gate."""
+def _select_raw_peaks(values, smooth, distance, prominence):
+    """Select smoothed peaks and apply the raw-intensity median gate."""
     peaks, ambiguous = select_peaks(smooth, distance, smooth.max() * prominence)
     if ambiguous or not len(peaks):
         return peaks, ambiguous
-    # NumPy median propagates a NaN anywhere in the raw signal. Its comparison
-    # then rejects every peak, including those away from that observation.
     if np.isnan(values).any():
         return np.empty(0, dtype=np.int64), False
     middle = len(values) // 2
     partitioned = np.partition(values, middle)
-    median = np.float64(partitioned[middle])
+    median = float(partitioned[middle])
     if len(values) % 2 == 0:
-        lower = partitioned[:middle].max()
-        if float32_values:
-            # NumPy's float32 mean adds before dividing, including overflow.
-            median = np.float64(np.float32(np.float32(lower + partitioned[middle]) / np.float32(2)))
-        else:
-            median = (np.float64(lower) + np.float64(partitioned[middle])) / 2.0
+        lower = float(partitioned[:middle].max())
+        median = (lower + median) * 0.5
     selected = np.empty(len(peaks), dtype=np.int64)
     count = 0
     for peak in peaks:
@@ -70,24 +73,37 @@ def _select_raw_peaks(values, smooth, distance, prominence, float32_values):
     return selected[:count], False
 
 
-def maxima(values, config):
-    if config.peak_distance > np.iinfo(np.int64).max:
-        return upstream.gaussian_filter_and_prominence_method(
-            values, config.smoothing_sigma, config.peak_prominence, config.peak_distance
-        )
+def _scipy_maxima(values, sigma, prominence, distance):
+    smooth = gaussian_filter1d(np.r_[0.0, values.astype(np.float64), 0.0], sigma)
+    peaks, _ = find_peaks(smooth, prominence=smooth.max() * prominence, distance=distance)
+    if not len(peaks) or np.isnan(values).any():
+        return np.empty(0, dtype=np.int64)
+    median = float(np.median(values))
+    raw_peaks = peaks - 1
+    return raw_peaks[values[raw_peaks] > median].astype(np.int64)
+
+
+def maxima(values, config, times=None):
+    sigma = float(config.smoothing_sigma)
+    distance = int(config.peak_distance)
+    if times is not None and len(times) > 1 and (
+        config.smoothing_seconds > 0 or config.peak_distance_seconds > 0
+    ):
+        dt = float(np.median(np.diff(times)))
+        if dt > 0:
+            if config.smoothing_seconds > 0:
+                sigma = max(1e-6, config.smoothing_seconds / dt)
+            if config.peak_distance_seconds > 0:
+                distance = max(1, int(np.ceil(config.peak_distance_seconds / dt)))
+    if distance > np.iinfo(np.int64).max:
+        return _scipy_maxima(values, sigma, config.peak_prominence, distance)
     try:
-        smooth = smooth_padded(values, gaussian_weights(config.smoothing_sigma))
+        smooth = smooth_padded(values, gaussian_weights(sigma))
     except (AttributeError, TypeError):
-        # Private SciPy API changes must affect speed only, never the result.
-        smooth = gaussian_filter1d(np.r_[0.0, values.astype(float), 0.0], config.smoothing_sigma)
-    peaks, ambiguous = _select_raw_peaks(
-        values, smooth, config.peak_distance, config.peak_prominence, values.dtype == np.float32
-    )
+        smooth = gaussian_filter1d(np.r_[0.0, values.astype(np.float64), 0.0], sigma)
+    peaks, ambiguous = _select_raw_peaks(values, smooth, distance, config.peak_prominence)
     if ambiguous:
-        # Preserve the installed NumPy/SciPy unstable priority order for ties.
-        return upstream.gaussian_filter_and_prominence_method(
-            values, config.smoothing_sigma, config.peak_prominence, config.peak_distance
-        )
+        return _scipy_maxima(values, sigma, config.peak_prominence, distance)
     return peaks
 
 
@@ -105,24 +121,99 @@ def _span_state(y, left, right):
             value = y[i]
             if value > 0:
                 count += 1
-            # NumPy argmax selects the first NaN as well as the first tie.
             if value > height or (np.isnan(value) and not np.isnan(height)):
                 apex, height = i, value
     return left, right, count, apex
 
 
-def summarize_intervals(trace, config, polarity, feature_type, status):
-    signals = np.asarray(trace[:, :2], dtype=np.float32)
-    y = signals[:, 1]
+@njit(cache=True, nogil=True)
+def _has_continuity_core(y, min_scans):
+    """Require >=3 positive scans within some 4-scan window when min_scans >= 3."""
+    if min_scans < 3:
+        return True
+    n = len(y)
+    if n < 3:
+        return False
+    window = 0
+    for i in range(n):
+        if y[i] > 0.0:
+            window += 1
+        if i >= 4 and y[i - 4] > 0.0:
+            window -= 1
+        if window >= 3:
+            return True
+    return False
+
+
+def _filter_shallow_valleys(values, peaks, valley_ratio=0.80):
+    """Merge adjacent peak candidates whose intervening valley is too shallow."""
+    if len(peaks) < 2:
+        return peaks
+    kept = [int(peaks[0])]
+    for pk in peaks[1:]:
+        pk = int(pk)
+        prev = kept[-1]
+        valley = float(np.min(values[prev : pk + 1]))
+        if valley <= valley_ratio * min(float(values[prev]), float(values[pk])):
+            kept.append(pk)
+        elif values[pk] > values[prev]:
+            kept[-1] = pk
+    return np.asarray(kept, dtype=np.int64)
+
+
+def _smooth3(values):
+    """Lightweight 3-point binomial filter [0.25, 0.5, 0.25] for jitter separation."""
+    if len(values) < 3:
+        return values
+    out = np.empty_like(values, dtype=np.float64)
+    out[1:-1] = 0.25 * values[:-2] + 0.5 * values[1:-1] + 0.25 * values[2:]
+    out[0] = 0.5 * values[0] + 0.25 * values[1]
+    out[-1] = 0.25 * values[-2] + 0.5 * values[-1]
+    return out
+
+
+def _is_noisy_guard(values, apex_rel, noise, noise_limit):
+    """Distinguish noisy/bleed/sawtooth traces from smooth multi-isomer EICs."""
+    if noise <= noise_limit:
+        return False
+    if len(values) < 20:
+        return True
+    peak = float(values[apex_rel])
+    if peak <= 0.0:
+        return True
+    if float(np.median(values)) >= 0.25 * peak:
+        return True
+    sm = _smooth3(values)
+    nsc_sm = noise_score_at_apex(sm, int(np.argmax(sm)))
+    return max(0.0, noise - nsc_sm) >= 1.0
+
+
+def _weighted_central_mz(mz_slice, values, apex_rel):
+    """Intensity-weighted m/z over scans at or above 50% of apex height."""
+    height = float(values[apex_rel])
+    if height <= 0.0 or not np.isfinite(height):
+        return float(mz_slice[apex_rel])
+    mask = values >= 0.5 * height
+    if np.any(mask):
+        weights = values[mask] / height
+        total = float(np.sum(weights))
+        if total > 0.0 and np.isfinite(total):
+            return float(np.sum(mz_slice[mask] * weights) / total)
+    return float(mz_slice[apex_rel])
+
+
+def summarize_intervals(trace, config, polarity, feature_type, status, scan_indices=None):
+    mz_arr = np.asarray(trace[:, 0], dtype=np.float64)
+    y = np.asarray(trace[:, 1], dtype=np.float64)
+    seconds = np.asarray(trace[:, 2], dtype=np.float64)
+    thresholds = np.asarray(trace[:, 3], dtype=np.float64)
     left, right, count, apex = _span_state(y, 0, len(y))
     if left == right:
-        from .features import _summarize_trace_reference
-
-        yield from _summarize_trace_reference(trace, config, polarity)
         return
-    minutes = (trace[:, 2] / 60.0).tolist()
-    parent_mass = float(signals[apex, 0])
-    # left, right, was split, terminal, cached noise score, count, first apex.
+    if count < config.min_scans:
+        return
+    parent_mass = _weighted_central_mz(mz_arr[left:right], y[left:right], apex - left)
+    # (left, right, was_split, terminal, cached_noise, count, first_apex)
     intervals = [(left, right, False, False, None, count, apex)]
     noise_limit = config.peak_noise_score_limit if config.peak_shape_guard else np.inf
     if config.segment:
@@ -134,52 +225,71 @@ def summarize_intervals(trace, config, polarity, feature_type, status):
                     continue
                 values = y[left:right]
                 noise = noise_score_at_apex(values, apex - left)
-                if count < 5 or noise > noise_limit:
+                if count < 5 or _is_noisy_guard(values, apex - left, noise, noise_limit):
                     following.append((left, right, split, True, noise, count, apex))
                     continue
-                peaks = maxima(values, config)
+                peaks = maxima(values, config, seconds[left:right])
+                peaks = _filter_shallow_valleys(values, peaks)
                 if len(peaks) < 2:
                     following.append((left, right, split, True, noise, count, apex))
                     continue
                 valleys = [left]
-                valleys.extend(
-                    left + int(a + np.argmin(values[a:b])) for a, b in zip(peaks[:-1], peaks[1:])
-                )
-                valleys.append(right - 1)
+                for a, b in zip(peaks[:-1], peaks[1:]):
+                    valleys.append(left + int(a + np.argmin(values[a : b + 1])))
+                valleys.append(right)
+                # Half-open non-overlapping intervals [a, b) avoid valley double-counting.
                 for a, b in zip(valleys[:-1], valleys[1:]):
-                    a, b, observed, top = _span_state(y, a, b + 1)
-                    following.append((a, b, True, False, None, observed, top))
+                    aa, bb, observed, top = _span_state(y, a, b)
+                    if aa < bb:
+                        following.append((aa, bb, True, False, None, observed, top))
             intervals = following
             if all(item[3] for item in intervals):
                 break
+
+    keep_trace = config.group_ions or config.associate_ms2
     for left, right, split, _, noise, count, apex in intervals:
         values = y[left:right]
         if count < config.min_scans:
             continue
-        mass = float(signals[apex, 0])
-        height = float(int(y[apex]))
-        times = minutes[left:right]
-        area = integrated_area(times, values)
+        if not _has_continuity_core(values, config.min_scans):
+            continue
+        apex_rel = apex - left
         if noise is None:
-            noise = noise_score_at_apex(values, apex - left)
-        threshold = float(trace[apex, 3])
+            noise = noise_score_at_apex(values, apex_rel)
+        times = seconds[left:right]
+        gsim, fwhm = gaussian_similarity_and_fwhm(times, values, apex_rel)
+        guarded = config.peak_shape_guard and _is_noisy_guard(values, apex_rel, noise, noise_limit)
+        # Discard non-chromatographic sawtooth/flat-bleed noise while keeping
+        # genuinely bell-shaped broad/tailing metabolites and smooth multi-isomer EICs.
+        if guarded and gsim < 0.50:
+            continue
+        mass = _weighted_central_mz(mz_arr[left:right], values, apex_rel)
+        height = float(y[apex])
+        area = integrated_area_seconds(times, values)
+        threshold = float(thresholds[apex])
+        apex_scan_idx = (
+            int(scan_indices[apex])
+            if scan_indices is not None and scan_indices[apex] >= 0
+            else None
+        )
         yield feature_type(
             mz=mass,
-            rt_apex_seconds=float(minutes[apex] * 60.0),
-            rt_start_seconds=float(times[0] * 60.0),
-            rt_end_seconds=float(times[-1] * 60.0),
+            rt_apex_seconds=float(seconds[apex]),
+            rt_start_seconds=float(times[0]),
+            rt_end_seconds=float(times[-1]),
             peak_height=height,
             peak_area=area,
-            scan_count=count,
+            scan_count=int(count),
+            fwhm_seconds=float(fwhm),
+            noise_score=float(noise),
+            apex_scan_index=apex_scan_idx,
             apex_noise_threshold=threshold,
             apex_threshold_ratio=height / threshold if threshold > 0 else None,
             polarity=polarity,
             intensity=height if config.quant_method == "peak_height" else area,
             quant_method=config.quant_method,
-            gaussian_similarity=float(gaussian_similarity(times, values, apex - left)),
-            segmentation_status=status(
-                config.segment, split, config.peak_shape_guard and noise > noise_limit
-            ),
-            trace=np.column_stack((values, trace[left:right, 2])) if config.group_ions else None,
+            gaussian_similarity=float(gsim),
+            segmentation_status=status(config.segment, split, guarded),
+            trace=np.column_stack((values, times)) if keep_trace else None,
             _parent_mz=parent_mass,
         )

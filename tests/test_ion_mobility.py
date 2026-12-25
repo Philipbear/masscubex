@@ -373,7 +373,10 @@ def test_uncollapsed_centroid_im_frames_match_collapsed_reference(tmp_path, budg
     out_im = tmp_path / "im.parquet"
     process_file(ref_path, out_ref, config=config)
     process_file(im_path, out_im, config=config)
-    assert list(iter_feature_rows(out_im)) == list(iter_feature_rows(out_ref))
+    strip_idx = {"apex_scan_index", "best_ms2_spectrum_index"}
+    assert [{k: v for k, v in r.items() if k not in strip_idx} for r in iter_feature_rows(out_im)] == [
+        {k: v for k, v in r.items() if k not in strip_idx} for r in iter_feature_rows(out_ref)
+    ]
     meta = json.loads((tmp_path / "im.parquet.json").read_text())
     assert meta["ms1_scans"] == len(heights)
     assert meta["ion_mobility_ms1_frames"] == len(heights)
@@ -481,7 +484,9 @@ def test_uncollapsed_profile_im_shared_tof_grid_matches_summed_profile(tmp_path)
     rows_ref = list(iter_feature_rows(out_ref))
     rows_im = list(iter_feature_rows(out_im))
     assert len(rows_im) == 2
-    assert rows_im == rows_ref
+    assert [{k: v for k, v in r.items() if k != "apex_scan_index"} for r in rows_im] == [
+        {k: v for k, v in r.items() if k != "apex_scan_index"} for r in rows_ref
+    ]
 
 
 def test_uncollapsed_profile_im_shifted_grid_fails_explicitly(tmp_path):

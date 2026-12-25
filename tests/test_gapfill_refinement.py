@@ -117,9 +117,9 @@ def test_broad_search_cannot_borrow_a_different_ms1_ion(tmp_path, monkeypatch):
     )
     source = write_mzml(tmp_path / "edge.mzML", spectra)
     (row,), _ = outputs(source, tmp_path / "out.tsv", config)
-    assert "gapfill_status" not in row
+    assert row["gapfill_status"] == "no_ms1_signal"
     assert row["ms1_quant_status"] == "imputed_noise"
     assert float(row["peak_height"]) == 10  # 0.1 * explicit noise floor, not the neighboring ion.
     assert row["peak_area"] == ""
-    assert "scan_count" not in row
+    assert int(row["scan_count"]) == 0
     assert len(json.loads(row["ms2_scan_numbers"])) == 1

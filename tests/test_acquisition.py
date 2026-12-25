@@ -347,7 +347,8 @@ def test_compression_is_detected_from_content_consistently(tmp_path, compressed,
     path.write_bytes(gzip.compress(data) if compressed else data)
     assert inspect_acquisition(path).vendor == "Thermo"
     assert len(list(iter_ms1(path))) == 1
-    assert resolve_ms2_filter(path, Config()).ms2_min_intensity == 10000
+    assert resolve_ms2_filter(path, Config()).ms2_min_intensity == 0.0
+    assert resolve_ms2_filter(path, Config(ms2_min_intensity=250.0)).ms2_min_intensity == 250.0
 
 
 @pytest.mark.parametrize(
@@ -469,8 +470,12 @@ def test_dia_extracts_same_ms1_features_without_fragment_links(tmp_path, monkeyp
     )
     result = process_file(dia, tmp_path / "dia.parquet")
     assert result.acquisition["mode"] == ("mixed_dia" if mixed else "dia")
-    assert list(iter_feature_rows(result.output)) == list(iter_feature_rows(expected.output))
-    rows = list(iter_feature_rows(result.output))
+    got_rows = list(iter_feature_rows(result.output))
+    exp_rows = list(iter_feature_rows(expected.output))
+    assert [{k: v for k, v in r.items() if k != "apex_scan_index"} for r in got_rows] == [
+        {k: v for k, v in r.items() if k != "apex_scan_index"} for r in exp_rows
+    ]
+    rows = got_rows
     assert len(rows) == 2
     assert all(not row["ms2_scan_numbers"] for row in rows)
     assert all(row["best_ms2_scan_number"] is None for row in rows)

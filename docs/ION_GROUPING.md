@@ -1,50 +1,43 @@
-# Ion grouping inherited from MassCube
+# Ion grouping (DAG isotope envelopes, adducts, neutral losses and ISF)
 
-Grouping follows the strongest-first single-file algorithm in
-[huaxuyu/masscube](https://github.com/huaxuyu/masscube), using the selected catalog
-below. It is enabled by default and changes labels, not intensities or MS2
-ownership. See [the complete algorithm and adaptations](UPSTREAM_COMPARISON.md).
+Grouping runs by default and changes ion annotations (`adduct`, `charge`,
+`group_id`, `isotope_state`, `is_in_source_fragment`, and optional
+`ion_relations`), without altering feature intensities or MS2 ownership.
+See [algorithm overview](UPSTREAM_COMPARISON.md).
 
-Each unassigned anchor starts as `[M+H]+` or `[M-H]-`. Group isotopes, matching
-ion forms, and source fragments from the selected best parent MS2. The nearest
-RT candidate is checked against the partner EIC over the anchor scan times.
-Upstream defaults are mass error <0.01 Da, RT difference <3 seconds, partner
-EIC ±0.005 Da and shared-positive-scan Pearson correlation >0.9. Fewer than
-three shared observations returns 1, as upstream; constant longer traces fail.
-No five-observation or overlap-fraction requirement is added.
+## Stage 1: Dual-step (`+1/z`, `+2/z`) DAG isotope envelopes
 
-The output has one `adduct` string per feature, `group_id`, `isotope_state`
-and `is_in_source_fragment`. The default anchor label is an
-assumption, not an identification. Related features have one final assignment;
-`--include-ion-relations` exports the assigned links and available evidence in
-the optional `ion_relations` column. A monomer
-H/Na pair does not generate a second dimer H/Na hypothesis. Actual dimer-mass
-ions remain allowed. Isotopes use the upstream M+1..M+3 offsets and the 1.5×
-relative-height limit for isotopes of assigned child ions.
+Before adduct matching, MassCubeX discovers isotope envelopes globally per
+polarity in descending charge order (`z = 3, 2, 1`) using a directed acyclic
+graph over `+1/z` and `+2/z` nuclear mass-defect bands with file-calibrated
+differential mass tolerances, `n >= 3` shared positive scans, and EIC Pearson
+correlation (default `>= 0.85`; `>= 0.88` for `z > 1`):
 
-The named water-loss forms below are handled as ion forms, as upstream. They
-are not independently marked as source fragments; a later best-MS2 match can
-set that flag under the upstream assignment order. Other fragments inherit the
-parent's ion form. Isotope flags do not automatically inherit the source-fragment
-flag. Polarity streams are grouped separately; unknown polarity leaves labels
-blank. `--no-group-ions` disables grouping; `--no-isf` disables MS2 product matches.
+- Handles halogenated and sulfur-containing patterns (`Cl`, `Br`, `S`) where
+  `M+1` is weak/absent or `M+2`/`M+4` exceeds `M+0`, keeping `M+0` at the true
+  monoisotopic root and selecting a unique best node per integer step.
+- Rejects `+H2` (`+2.01565 Da`) non-isotope pairs via tight nuclear mass-defect
+  bounds (`1.9950..2.0045 Da` for `+2`).
+- Requires a genuine fractional `+1/z` edge for `z > 1` components so
+  `+2/(z=2)` (`+1.00 Da`) never collides with `z=1` `13C`.
 
-The best spectrum after upstream fixed-intensity filtering and adjacent-centroid
-merging supplies fragment masses by default.
-`--isf-min-relative-intensity` defaults to 0 and `--isf-max-peaks` to 0 (unlimited);
-explicit pruning remains available. MS2 uses upstream adjacent-centroid merging; a separate profile-MS2
-mass-detection algorithm is not implemented. Grouping is not DIA deconvolution.
+## Stage 2: Adducts, neutral losses and MS2-supported ISF
 
-Source-fragment assignment does not use a catalog of allowed neutral losses.
-It searches for an MS1 feature matching an observed product-ion m/z from the
-anchor's selected best MS2: default mass error <0.01 Da, apex RT difference
-<3 seconds, same polarity, and partner EIC correlation >0.9. The EIC is extracted
-within ±0.005 Da on the anchor's scan times, and only the nearest-RT mass
-candidate is checked. When requested, the output link records the parent/fragment feature IDs,
-supporting MS2 identifiers, product-ion mass, mass error and correlation. These
-are putative assignments; coeluting unrelated ions or a chimeric MS2 can also
-satisfy the rule. As in upstream, fewer than three shared positive scans returns
-correlation 1, so that edge case does not establish a well-sampled peak-shape match.
+Strongest unassigned monoisotopic roots start as `[M+H]+` / `[M-H]-` (or
+`[M+zH]z+` / `[M-zH]z-` for confirmed `z > 1` envelopes, which do not enter
+`z=1` adduct/dimer tables). Batched float64 CSR mass/RT queries (active on
+both NumPy 1.x and 2.x) test catalog adducts, `neutral_loss` rules (exported
+with `relation="neutral_loss"`), and best-MS2 product ions strictly below
+`anchor.mz - max(0.5, r_ms1)` for in-source fragments (`is_in_source_fragment`).
+Every correlation check requires at least 3 shared positive scans (`n < 3`
+returns `NaN`, never `1.0`). When an adduct/ISF claims a monoisotopic root,
+its DAG isotope envelope inherits the updated `group_id` and `adduct`.
+
+Profile MS2 spectra are centroided before fragment matching.
+`--isf-min-relative-intensity` defaults to 0 and `--isf-max-peaks` to 0
+(unlimited). Polarity streams are grouped separately; `--no-group-ions`
+disables grouping and `--no-isf` disables MS2 product matches. Grouping is not
+DIA deconvolution.
 
 ## Selected ion catalog
 

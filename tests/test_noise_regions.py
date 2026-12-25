@@ -97,11 +97,11 @@ def test_missing_signal_imputes_height_only_from_compatible_nearest_scans(
     assert row["feature_origin"] == "ms2_seeded"
     assert row["ms1_quant_status"] == "imputed_noise"
     if quant == "peak_height":
-        assert row["peak_height"] == "2.0"
+        assert row["peak_height"] == "2.0000"
     else:
         assert "peak_height" not in row
-    assert row["peak_area"] == "" and "scan_count" not in row
-    assert row["apex_noise_threshold"] == "20.0"
+    assert row["peak_area"] == "" and row["scan_count"] == "0"
+    assert row["apex_noise_threshold"] == "20.0000"
     assert row["ion_relations"] == "[]"
     assert metadata["ms2_assigned"] == 1
     (disabled,), _ = outputs(
@@ -138,5 +138,5 @@ def test_explicit_broad_gapfill_override_is_capped_by_ms1_tolerance(tmp_path):
     )
     (row,), _ = outputs(source, tmp_path / "out.tsv", config)
     assert "gapfill_mz_radius_da" not in row
-    assert row["peak_height"] == "200.0" and row["ms1_quant_status"] == "imputed_noise"
-    assert row["peak_area"] == "" and "scan_count" not in row
+    assert row["peak_height"] == "200.0000" and row["ms1_quant_status"] == "imputed_noise"
+    assert row["peak_area"] == "" and row["scan_count"] == "0"

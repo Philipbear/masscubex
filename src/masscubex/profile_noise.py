@@ -68,7 +68,8 @@ def profile_thresholds(mz, intensity, config, *, median_width=31, minimum_sample
 
 
 def detect_profile(scan, config, mode):
-    mz, intensity = scan.mz.astype(np.float32), scan.intensity.astype(np.float32)
+    mz = np.ascontiguousarray(scan.mz, dtype=np.float64)
+    intensity = np.ascontiguousarray(scan.intensity, dtype=np.float64)
     if mode == "post_only":
         baseline = np.zeros(len(mz))
         threshold = np.zeros(len(mz))

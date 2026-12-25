@@ -30,18 +30,18 @@ class Config:
     )
     centroid_mz_tolerance_da: float = 0.002
     noise_mode: str = "adaptive"
-    noise_estimator: str = "low_tail"
+    noise_estimator: str = "robust"
     noise_layout: str = "bins"
     noise_fraction: float = 0.10
     noise_window_da: float = 100.0
-    noise_sigma: float = 3.0
+    noise_sigma: float = 3.5
     noise_clip_sigma: float = 2.0
     noise_iterations: int = 2
     noise_min_neighbors: int = 5
     min_intensity: float = 0.0
     min_scans: int = 5
-    max_gap_scans: int = 10
-    max_gap_seconds: float = 0.0  # Zero uses upstream's scan-count gap rule only.
+    max_gap_scans: int = 3
+    max_gap_seconds: float = 0.0  # Auto-tuned when 0 and auto_tune=True.
     segment: bool = True
     peak_shape_guard: bool = True
     peak_noise_score_limit: float = 3.0
@@ -52,6 +52,7 @@ class Config:
     segmentation_passes: int = 2
     peak_distance_seconds: float = 0.0
     assume_centroid: bool = False
+    infer_ms1_representation: bool = True
     profile_mode: str = "centroid"
     profile_min_points: int = 3
     profile_gap_factor: float = 4.0
@@ -60,11 +61,12 @@ class Config:
     include_ion_relations: bool = False
     include_apex_noise_threshold: bool = False
     include_gaussian_similarity: bool = False
+    include_tuning_representatives: bool = False
     associate_ms2: bool = True
     ms2_mz_tolerance_ppm: float = 0.0
     ms2_mz_tolerance_da: float = 0.1
     ms2_rt_tolerance: float = 0.0
-    ms2_min_intensity: float | None = None  # Upstream instrument default; explicit values override.
+    ms2_min_intensity: float | None = 0.0
     ms2_relative_intensity: float = 0.0
     ms2_max_isolation_width: float = 0.0
     ms2_seeded_features: bool = True
@@ -85,7 +87,7 @@ class Config:
     group_eic_mz_tolerance_da: float = 0.005
     isotope_rel_int_limit: float = 1.5
     group_rt_tolerance: float = 3.0
-    group_min_correlation: float = 0.9
+    group_min_correlation: float = 0.85
     isf_min_relative_intensity: float = 0.0
     isf_max_peaks: int = 0  # Zero retains all products from the selected spectrum.
     dia_policy: str = "process"
@@ -126,10 +128,12 @@ class Config:
             "segment",
             "peak_shape_guard",
             "assume_centroid",
+            "infer_ms1_representation",
             "include_peak_area",
             "include_ion_relations",
             "include_apex_noise_threshold",
             "include_gaussian_similarity",
+            "include_tuning_representatives",
             "associate_ms2",
             "ms2_seeded_features",
             "group_ions",
@@ -140,10 +144,12 @@ class Config:
                 raise ValueError(f"{name} must be a boolean")
         if self.noise_mode not in {"adaptive", "none"}:
             raise ValueError("noise_mode must be 'adaptive' or 'none'")
-        if self.noise_estimator not in {"low_tail", "clipped", "consistency"}:
-            raise ValueError("noise_estimator must be 'low_tail', 'clipped' or 'consistency'")
-        if self.noise_estimator == "consistency" and self.noise_layout != "bins":
-            raise ValueError("consistency noise uses fixed m/z bins")
+        if self.noise_estimator not in {"robust", "low_tail", "clipped", "consistency"}:
+            raise ValueError(
+                "noise_estimator must be 'robust', 'low_tail', 'clipped' or 'consistency'"
+            )
+        if self.noise_estimator in {"consistency", "robust"} and self.noise_layout != "bins":
+            raise ValueError(f"{self.noise_estimator} noise uses fixed m/z bins")
         if self.noise_layout not in {"bins", "sliding"}:
             raise ValueError("noise_layout must be 'bins' or 'sliding'")
         if self.profile_mode not in {"centroid", "reject"}:
@@ -240,8 +246,6 @@ class Config:
                 raise ValueError(f"{field.name} must be a finite number")
             if not math.isfinite(value) or (value < 0 if field.name in nonnegative else value <= 0):
                 raise ValueError(f"Invalid {field.name}: {value}")
-        if self.noise_sigma != 3.0:
-            raise ValueError("noise_sigma is fixed at 3; adjust noise_fraction to tune filtering")
         if self.mz_tolerance_da == 0 and self.mz_tolerance_ppm == 0:
             raise ValueError("At least one m/z tolerance must be positive")
         for prefix in ("ms2", "group"):
@@ -265,10 +269,6 @@ class Config:
             raise ValueError("peak_prominence must be <= 1")
         if self.ms2_relative_intensity > 1:
             raise ValueError("ms2_relative_intensity must be <= 1")
-        if self.smoothing_seconds or self.peak_distance_seconds:
-            raise ValueError(
-                "Upstream splitting uses scan units; use smoothing_sigma and peak_distance"
-            )
 
     def to_dict(self):
         result = asdict(self)
@@ -319,5 +319,9 @@ TUNABLE_FIELDS = frozenset(
         "ms2_seed_rt_tolerance",
         "precursor_max_age_seconds",
         "gapfill_max_gap_seconds",
+        "group_mz_tolerance_ppm",
+        "group_mz_tolerance_da",
+        "group_eic_mz_tolerance_da",
+        "group_rt_tolerance",
     }
 )

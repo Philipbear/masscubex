@@ -113,6 +113,8 @@ def extract_features(
         input_points=0,
         retained_centroids=0,
         profile_scans=0,
+        inferred_profile_scans=0,
+        inferred_centroid_scans=0,
         ion_mobility_ms1_frames=0,
         ion_mobility_ms1_source_scans=0,
         ion_mobility_ms1_array_spectra=0,
@@ -150,6 +152,11 @@ def extract_features(
         stats["input_points"] += len(scan.mz)
         if not scan.centroided:
             stats["profile_scans"] += 1
+        if scan.inferred_representation:
+            if scan.centroided:
+                stats["inferred_centroid_scans"] += 1
+            else:
+                stats["inferred_profile_scans"] += 1
         if scan.ion_mobility_scans > 0:
             stats["ion_mobility_ms1_frames"] += 1
             stats["ion_mobility_ms1_source_scans"] += scan.ion_mobility_scans
@@ -157,12 +164,15 @@ def extract_features(
             stats["ion_mobility_ms1_array_spectra"] += 1
         if scan.ion_mobility_profile_inferred:
             stats["ion_mobility_ms1_profile_inferred_frames"] += 1
-        mz, intensity, threshold = preprocessor(scan, config)
+        mz, intensity, threshold = preprocessor(scan, effective)
         stats["retained_centroids"] += len(mz)
         if spectra is not None:
             spectra.append(scan.rt, scan.polarity, mz, intensity)
         yield from with_edges(
-            tracker.add_features(mz, intensity, threshold, scan.rt, scan.polarity), scan.polarity
+            tracker.add_features(
+                mz, intensity, threshold, scan.rt, scan.polarity, scan.spectrum_index
+            ),
+            scan.polarity,
         )
     for polarity, tracker in trackers.items():
         yield from with_edges(tracker.flush_features(polarity), polarity)
@@ -307,6 +317,11 @@ def process_file(
             )
         if acquisition.mode == "non_ms_only":
             raise ValueError(f"Non-MS-only export contains no mass spectra: {source}")
+        if acquisition.mode == "non_chromatographic":
+            raise ValueError(
+                f"Non-chromatographic acquisition has no LC retention-time separation: {source}; "
+                "direct-infusion / MALDI / constant-RT exports cannot be used for LC-MS feature extraction"
+            )
         if acquisition.is_dia:
             if config.dia_policy == "skip":
                 return ProcessingResult(
@@ -362,9 +377,7 @@ def process_file(
             if runtime_config.group_ions:
                 from .grouping_spectra import GroupingSpectra
 
-                # Preprocessing already produces exact upstream float32 values.
-                # Keep that representation on disk instead of doubling its size.
-                grouping_spectra = GroupingSpectra(output.parent, dtype="float32")
+                grouping_spectra = GroupingSpectra(output.parent, dtype="float64")
             collector = MS2Collector(runtime_config, tuning.configs)
             stream_ms1 = collector.ms1_stream(scans) if runtime_config.associate_ms2 else scans
             noise_cache = None
@@ -431,9 +444,17 @@ def process_file(
 
                     started = time.perf_counter()
                     group_ions(
-                        features, collector.records, runtime_config, stats, spectra=grouping_spectra
+                        features,
+                        collector.records,
+                        runtime_config,
+                        stats,
+                        tuning.configs,
+                        spectra=grouping_spectra,
                     )
                     timings["ion_grouping"] = time.perf_counter() - started
+                else:
+                    for feature in features:
+                        feature.trace = None
             extraction_before_write = timings.get("feature_extraction", 0.0)
             started = time.perf_counter()
             count = write_features(temp_table, features, output_format, config=runtime_config)
@@ -468,6 +489,9 @@ def process_file(
                 "ion_mobility_profile_inferred": bool(
                     stats.get("ion_mobility_ms1_profile_inferred_frames")
                 ),
+                "inferred_ms1_representation": bool(
+                    stats.get("inferred_profile_scans") or stats.get("inferred_centroid_scans")
+                ),
                 "scope": "entire_file",
                 "disabled_operations": (
                     ["ms2_association", "ms2_seeded_features", "ms2_in_source_fragments"]
@@ -477,14 +501,14 @@ def process_file(
                 "dia_deconvolution": False,
             },
             "algorithm_policy": {
-                "upstream_commit": "356748ede691862b9a87f67812db5e728a703b9d",
-                "upstream_version": "1.2.22",
-                "core_algorithms": "upstream_with_configurable_extensions",
+                "core_algorithms": "masscubex_native_float64",
+                "noise_estimator": runtime_config.noise_estimator,
                 "adaptive_ms1_noise": runtime_config.noise_mode == "adaptive",
                 "auto_tuning_extension": runtime_config.auto_tune,
                 "profile_centroiding_extension": runtime_config.profile_mode == "centroid",
                 "ms2_seeding_extension": runtime_config.ms2_seeded_features,
-                "scan_precision": "float32_as_upstream",
+                "isotope_grouping": "dual_step_dag" if runtime_config.group_ions else "disabled",
+                "scan_precision": "float64",
             },
             "features": count,
             **stats,

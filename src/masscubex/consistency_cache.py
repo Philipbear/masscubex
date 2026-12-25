@@ -61,7 +61,7 @@ class ConsistencyCache:
     def build(self, scans, records, config, configs):
         started = time.perf_counter()
         profile_status = Counter()
-        empty = np.empty(0, dtype=np.float32)
+        empty = np.empty(0, dtype=np.float64)
         with (
             (self.directory / "mz.bin").open("wb") as mz_file,
             (self.directory / "intensity.bin").open("wb") as intensity_file,
@@ -79,14 +79,18 @@ class ConsistencyCache:
                     )
                     profile_status.update(status)
                 else:
-                    mz, intensity = scan.mz.astype(np.float32), scan.intensity.astype(np.float32)
-                mz_file.write(np.ascontiguousarray(mz, dtype=np.float32).tobytes())
-                intensity_file.write(np.ascontiguousarray(intensity, dtype=np.float32).tobytes())
+                    mz = np.ascontiguousarray(scan.mz, dtype=np.float64)
+                    intensity = np.ascontiguousarray(scan.intensity, dtype=np.float64)
+                keep_pos = intensity > 0
+                if not np.all(keep_pos):
+                    mz, intensity = mz[keep_pos], intensity[keep_pos]
+                mz_file.write(np.ascontiguousarray(mz, dtype=np.float64).tobytes())
+                intensity_file.write(np.ascontiguousarray(intensity, dtype=np.float64).tobytes())
                 self._offsets.append(self._offsets[-1] + len(mz))
                 self.frames.append(replace(scan, mz=empty, intensity=empty, centroided=True))
                 self._profile.append(was_profile)
-        mz = self._map("mz", np.float32)
-        intensity = self._map("intensity", np.float32)
+        mz = self._map("mz", np.float64)
+        intensity = self._map("intensity", np.float64)
         for i, frame in enumerate(self.frames):
             a, b = self._offsets[i : i + 2]
             frame.mz, frame.intensity = mz[a:b], intensity[a:b]

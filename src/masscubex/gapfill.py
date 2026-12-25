@@ -109,6 +109,9 @@ def seed_ms2_features(
         scan = records[i]
         if assignments[i].feature_index is not None or ineligible_reason(scan, config):
             continue
+        if scan.peak_count is not None and scan.peak_count == 0:
+            assignments[i] = MS2Assignment(None, "empty_ms2_spectrum")
+            continue
         polarity = scan.polarity
         if polarity == "unknown" and len(polarities) == 1:
             polarity = polarities[0]
@@ -205,6 +208,7 @@ def seed_ms2_features(
                 source,
                 assume_centroid=config.assume_centroid,
                 ion_mobility_policy=config.ion_mobility_policy,
+                infer_ms1_representation=config.infer_ms1_representation,
             )
         ) as scans:
             for scan in scans:

@@ -63,7 +63,7 @@ class AcquisitionInfo:
     ms_levels: dict
     inspection_complete: bool
     binary_arrays_decoded: bool = False
-    detector_version: int = 2
+    detector_version: int = 3
     chromatograms_inspected: int = 0
     non_ms_spectra_inspected: int = 0
 
@@ -91,7 +91,11 @@ class _Spectrum:
     width: float | None = None
     scan_lower: float | None = None
     scan_upper: float | None = None
+    obs_lower: float | None = None
+    obs_upper: float | None = None
     scan_ranges: list = field(default_factory=list)
+    rt: float | None = None
+    has_im: bool = False
     emitted: bool = False
     non_ms: bool = False
 
@@ -139,7 +143,7 @@ class _WindowCycles:
         self.current = []
         self.invalid = False
         self.cycles = deque(maxlen=3)
-        self.recent = deque(maxlen=384)
+        self.recent = deque(maxlen=1536)
         self.survey = None
 
     def boundary(self):
@@ -155,7 +159,7 @@ class _WindowCycles:
         return False
 
     def add(self, window):
-        if not self.invalid and len(self.current) < 256:
+        if not self.invalid and len(self.current) < 1024:
             self.current.append(window)
         elif not self.invalid:
             # An oversized cycle is unsupported evidence, not a truncated fit.
@@ -169,7 +173,7 @@ class _WindowCycles:
         recent = list(self.recent)
         # Repeated blocks must be identical, cover >=100 Da and densely tile
         # that span. Repeated sparse PRM targets therefore do not qualify.
-        for size in range(2, min(128, count // 3) + 1):
+        for size in range(2, min(512, count // 3) + 1):
             a, b, c = recent[-3 * size : -2 * size], recent[-2 * size : -size], recent[-size:]
             if a == b == c and _tiled(a, self.survey):
                 return True
@@ -210,6 +214,9 @@ class _MetadataTarget:
         self.spectra_inspected = 0
         self.chromatograms_inspected = 0
         self.non_ms_spectra_inspected = 0
+        self.ms1_with_rt = 0
+        self.ms1_rt_samples = {}
+        self.ms1_has_im = False
         self.root_seen = False
 
     def _dia(self, family, evidence):
@@ -283,6 +290,34 @@ class _MetadataTarget:
             scan.scan_lower = _number(value)
         elif accession == "MS:1000500":
             scan.scan_upper = _number(value)
+        elif accession == "MS:1000528":
+            scan.obs_lower = _number(value)
+        elif accession == "MS:1000527":
+            scan.obs_upper = _number(value)
+        elif accession in {"MS:1000016", "MS:1000894"}:
+            rt = _number(value)
+            if rt is not None and scan.rt is None:
+                scan.rt = rt
+        elif accession in {
+            "MS:1002476",
+            "MS:1002815",
+            "MS:1001581",
+            "MS:1002477",
+            "MS:1002816",
+            "MS:1002893",
+            "MS:1003006",
+            "MS:1003007",
+            "MS:1003008",
+            "MS:1003153",
+            "MS:1003154",
+            "MS:1003155",
+            "MS:1003156",
+        }:
+            if (
+                accession not in {"MS:1002476", "MS:1002815", "MS:1001581"}
+                or _number(value) is not None
+            ):
+                scan.has_im = True
         elif accession == "MS:1000512" and _ALL_ION_FILTER.search(value):
             self._dia("all_ion", f"All-ion scan filter: {value}"[:300])
 
@@ -318,12 +353,22 @@ class _MetadataTarget:
                 self._emit(self.spectra[-1])  # Parent scan precedes nested MS2.
             scan = _Spectrum(native_id=attrs.get("id", attrs.get("num", "")))
             if self.kind == "mzxml":
-                scan.level = int(attrs.get("msLevel", 0))
+                raw_level = attrs.get("msLevel", "0")
+                if raw_level == "":
+                    # Agilent/optical DAD channels exported in mzXML carry empty msLevel="".
+                    scan.non_ms = True
+                else:
+                    scan.level = int(raw_level)
                 scan.polarity = {"+": "positive", "-": "negative"}.get(
                     attrs.get("polarity"), "unknown"
                 )
                 scan.scan_lower = _number(attrs.get("startMz"))
                 scan.scan_upper = _number(attrs.get("endMz"))
+                scan.obs_lower = _number(attrs.get("lowMz"))
+                scan.obs_upper = _number(attrs.get("highMz"))
+                rt_attr = attrs.get("retentionTime")
+                if rt_attr:
+                    scan.rt = rt_attr
             self.spectra.append(scan)
             if self.kind == "mzxml":
                 self._mode("scan type", attrs.get("scanType", ""))
@@ -356,9 +401,23 @@ class _MetadataTarget:
         self.levels[scan.level] += 1
         cycle = self.cycles.setdefault(scan.polarity, _WindowCycles())
         if scan.level == 1:
+            if scan.rt is not None:
+                self.ms1_with_rt += 1
+                seen = self.ms1_rt_samples.setdefault(scan.polarity, set())
+                if len(seen) < 5:
+                    seen.add(scan.rt)
+            if scan.has_im:
+                self.ms1_has_im = True
             if scan.scan_ranges:
                 scan.scan_lower = min(a for a, _ in scan.scan_ranges)
                 scan.scan_upper = max(b for _, b in scan.scan_ranges)
+            if scan.scan_lower is None or scan.scan_upper is None:
+                if (
+                    scan.obs_lower is not None
+                    and scan.obs_upper is not None
+                    and scan.obs_upper - scan.obs_lower >= 100
+                ):
+                    scan.scan_lower, scan.scan_upper = scan.obs_lower, scan.obs_upper
             if (
                 scan.scan_lower is not None
                 and scan.scan_upper is not None
@@ -386,18 +445,18 @@ class _MetadataTarget:
                 lower = valid[0] - (scan.lower if scan.lower is not None else width / 2)
                 upper = valid[0] + (scan.upper if scan.upper is not None else width / 2)
                 if lower >= 0 and upper > lower:
-                    window = (round(lower, 4), round(upper, 4))
+                    # Quantize to 0.01 Da so sub-mDa converter jitter does not break cycle matching.
+                    window = (round(lower, 2), round(upper, 2))
                     survey = self.ms1_ranges.get(scan.polarity)
                     if survey is not None:
                         overlap = max(0.0, min(upper, survey[1]) - max(lower, survey[0]))
-                        if overlap / (survey[1] - survey[0]) >= 0.90:
-                            previous, count = self.full_range_windows.get(scan.polarity, (None, 0))
-                            count = count + 1 if window == previous else 1
-                            self.full_range_windows[scan.polarity] = (window, count)
+                        if upper - lower >= 100 and overlap / (survey[1] - survey[0]) >= 0.90:
+                            count = self.full_range_windows.get(scan.polarity, 0) + 1
+                            self.full_range_windows[scan.polarity] = count
                             if count >= 3:
                                 self._dia(
                                     "all_ion",
-                                    f"Three identical MS2 isolation windows {window} cover >=90% of "
+                                    f"Three MS2 isolation windows (e.g. {window}) cover >=90% of "
                                     f"the acquired MS1 range {survey}",
                                 )
                         else:
@@ -447,6 +506,17 @@ class _MetadataTarget:
             mode, confidence = "non_ms_only", "observed"
         elif not self.spectra_inspected and self.chromatograms_inspected:
             mode, confidence = "chromatogram_only", "observed"
+        elif self.levels.get(1, 0) >= 1 and self.ms1_with_rt == 0:
+            mode, confidence = "non_chromatographic", "observed"
+            self.evidence.append("MS1 spectra have no retention time metadata")
+        elif (
+            self.levels.get(1, 0) >= 5
+            and not self.ms1_has_im
+            and self.ms1_rt_samples
+            and all(len(values) <= 1 for values in self.ms1_rt_samples.values())
+        ):
+            mode, confidence = "non_chromatographic", "observed"
+            self.evidence.append("MS1 retention times are constant across all scans")
         elif self.levels and set(self.levels) == {1}:
             mode, confidence = "ms1_only", "observed"
         else:

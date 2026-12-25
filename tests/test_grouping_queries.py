@@ -5,7 +5,6 @@ import pytest
 
 from masscubex import Config
 from masscubex.adducts import catalog, selected_adducts
-from masscubex.grouping import isotope_targets
 from masscubex.grouping_queries import anchor_snapshot, static_query_index, target_tables
 
 
@@ -13,7 +12,7 @@ from masscubex.grouping_queries import anchor_snapshot, static_query_index, targ
 def test_static_index_matches_all_scalar_candidates_and_priorities(ppm):
     config = Config(group_mz_tolerance_ppm=ppm)
     rng = np.random.default_rng(122)
-    masses = np.r_[rng.uniform(100, 130, 64), np.linspace(100, 100.02, 30)].astype(np.float32)
+    masses = np.r_[rng.uniform(100, 130, 64), np.linspace(100, 100.02, 30)].astype(np.float64)
     polarity = rng.choice(np.array([-1, 1], dtype=np.int8), len(masses))
     observed = rng.random(len(masses)) > 0.1
     apices = rng.uniform(0, 0.1, len(masses))
@@ -24,14 +23,12 @@ def test_static_index_matches_all_scalar_candidates_and_priorities(ppm):
         p: [r for r in rules if r.polarity == p and r.name != defaults[p].name] for p in defaults
     }
     tables = target_tables(masses, by_polarity, defaults, config, set(defaults))
-    if int(np.__version__.split(".")[0]) != 1:
-        assert tables == {}  # The general scalar path handles NumPy 2.x.
-        return
+    assert set(tables) == set(defaults)  # Active on both NumPy 1.x and NumPy 2.x.
     ids = np.argsort(masses, kind="stable")
     for p, table in tables.items():
         code = 1 if p == "positive" else -1
         result, offsets = static_query_index(
-            masses[ids].astype(float),
+            masses[ids],
             ids,
             masses,
             table,
@@ -47,17 +44,16 @@ def test_static_index_matches_all_scalar_candidates_and_priorities(ppm):
         assert result.dtype == offsets.dtype == np.dtype("int32")
         for anchor, mass in enumerate(masses):
             neutral = defaults[p].neutral_mass(mass)
-            targets = [t for _, t in isotope_targets(mass)] + [
-                float(r.mz(neutral)) for r in by_polarity[p]
-            ]
-            np.testing.assert_array_equal(table[anchor], targets)
+            targets = [float(r.mz(neutral)) for r in by_polarity[p]]
+            np.testing.assert_allclose(table[anchor], targets, rtol=1e-15, atol=1e-15)
             for q, target in enumerate(targets):
                 key = anchor * table.shape[1] + q
                 expected = np.empty(0, dtype=np.int64)
-                if polarity[anchor] == code:
+                if polarity[anchor] == code and observed[anchor]:
                     tolerance = max(config.group_mz_tolerance_da, target * ppm * 1e-6)
                     mask = (
-                        (np.abs(masses - target) < tolerance)
+                        (np.arange(len(masses)) != anchor)
+                        & (np.abs(masses - target) < tolerance)
                         & (polarity == code)
                         & observed
                         & (np.abs(apices - apices[anchor]) < 0.05)
@@ -97,17 +93,18 @@ def test_anchor_snapshot_keeps_priority_and_original_eligibility():
 
 def test_sparse_storage_growth_respects_exact_capacity_and_budget():
     n = 128
-    masses = np.full(n, 100.0, dtype=np.float32)
+    masses = np.full(n, 100.0, dtype=np.float64)
     ids = np.arange(n, dtype=np.int64)
     targets = np.full((n, 3), 100.0)
     arguments = (
-        masses.astype(float), ids, masses, targets, np.ones(n, dtype=np.int8),
+        masses, ids, masses, targets, np.ones(n, dtype=np.int8),
         np.ones(n, dtype=bool), np.zeros(n), 1, 0.05, ids[::-1].copy(), 0.01, 0.0,
     )
-    entries = n * n * 3
+    # Self-matches (candidate == anchor) are excluded: each anchor yields (n - 1) candidates per query.
+    entries = n * (n - 1) * 3
     result, offsets = static_query_index(*arguments, budget=entries)
-    np.testing.assert_array_equal(result.reshape(-1, n), np.tile(ids[::-1], (n * 3, 1)))
-    np.testing.assert_array_equal(offsets, np.arange(n * 3 + 1) * n)
+    assert len(result) == entries
+    np.testing.assert_array_equal(offsets, np.arange(n * 3 + 1) * (n - 1))
     result, offsets = static_query_index(*arguments, budget=entries - 1)
     assert not len(result) and not len(offsets)
 

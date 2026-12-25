@@ -1,9 +1,11 @@
 # MassCubeX
 
-Fast extraction of one feature table per mzML or mzXML file, built on
-[MassCube 1.2.22](https://github.com/huaxuyu/masscube/tree/356748ede691862b9a87f67812db5e728a703b9d).
-MassCubeX supports profile MS1 data, polarity switching, adaptive MS1 noise
-filtering, automatic mass-tolerance tuning, MS/MS scan association and ion grouping.
+Fast, float64 single-file LC-MS feature extraction from mzML or mzXML to Parquet/TSV,
+originally inspired by [MassCube](https://github.com/huaxuyu/masscube).
+MassCubeX supports centroid and profile MS1/MS2 data, ion mobility (drift-time / 1/K0)
+frame collapsing, polarity switching, scale-invariant robust MS1 noise filtering,
+automatic mass/RT calibration, MAP MS/MS association, dual-step DAG isotope/adduct/ISF
+grouping, and resumable repository-scale execution.
 Dataset alignment is a separate downstream task.
 
 ## Install
@@ -19,9 +21,9 @@ python -m pip install -e .
 masscubex warmup
 ```
 
-On Windows, activate with `.venv\Scripts\activate`. MS-Numpress input additionally
-requires `python -m pip install -e '.[numpress]'`; see the
-[installation guide](docs/USAGE.md#optional-numpress-decoder) for Python 3.13.
+On Windows, activate with `.venv\Scripts\activate`. Built-in Numba/NumPy MS-Numpress
+(`linear`, `pic`, `slof`) decoders work out of the box without external C++ extensions;
+see the [installation guide](docs/USAGE.md#optional-numpress-decoder).
 
 ## Command-line usage
 
@@ -46,9 +48,14 @@ masscubex extract sample.mzXML -o features --format tsv
 
 ### Choose output columns
 
-The default table has 15 columns, including **peak height**, RT boundaries,
-all associated MS/MS scan numbers, the best MS/MS scan, feature origin and compact
-adduct/isotope/in-source-fragment labels. `scan_count` is not exported.
+The default table (schema v14) has 26 lightweight scalar columns, including
+**peak height**, RT boundaries, `scan_count`, `fwhm_seconds`, `noise_score`,
+`apex_scan_index`, all associated MS/MS scan numbers, lightweight best-MS/MS
+metadata (`best_ms2_scan_number`, `best_ms2_spectrum_index`,
+`best_ms2_precursor_mz`, `best_ms2_isolation_width`, `best_ms2_peak_count`,
+`best_ms2_fragment_intensity`), feature origin, `gapfill_status`, and compact
+adduct/charge/isotope/in-source-fragment labels. Full MS/MS peak arrays are
+never stored in the feature table.
 
 | Option | Effect |
 | --- | --- |
@@ -62,17 +69,20 @@ adduct/isotope/in-source-fragment labels. `scan_count` is not exported.
 masscubex extract sample.mzML -o features --include-peak-area --include-ion-relations
 ```
 
-RT is in seconds, rounded to two decimals. m/z has five decimals, intensities
-have one, and correlation/shape scores have four. Tables have source-path hashes
-in their filenames to avoid collisions, plus a JSON sidecar containing parameters,
-calibration, acquisition information and exceptional MS/MS identifier lookups.
+RT and FWHM are in seconds (two decimals); m/z has five decimals, isolation
+width has three, and intensities, areas, noise scores, correlation and shape
+scores have four decimals (preserving normalized sub-unit intensities). Tables
+have source-path hashes in their filenames to avoid collisions, plus a JSON
+sidecar containing parameters, calibration, acquisition information and
+exceptional MS/MS identifier lookups.
 
 ### Noise, grouping and saved parameters
 
-The default MS1 noise threshold is μ + 3σ from the lowest 10% of positive
-intensities in fixed 100 Da bins, with a minimum of five background points.
-The optional consistency estimator also uses μ + 3σ, identifies repeated
-intensity populations and protects ions supported by neighboring scans or MS/MS:
+The default MS1 noise estimator (`--noise-estimator robust`, `--noise-sigma 3.5`)
+is scale-invariant and adapts automatically between sparse vendor-thresholded
+spectra (e.g., Orbitrap FTMS) and dense shot-noise spectra (e.g., Q-TOF,
+profile, or floor-tied blanks) in fixed 100 Da bins. Legacy `--noise-estimator
+low_tail`, `clipped`, and `consistency` estimators remain available:
 
 ```bash
 masscubex extract sample.mzML -o features --noise-estimator consistency
@@ -117,10 +127,11 @@ disabled for these comparisons; speed depends on input and settings.
 
 ## Methods and license
 
-Tracing, peak splitting, quantification and ion grouping follow the pinned
-MassCube version. Adaptive MS1 noise, tolerance calibration, profile centroiding,
-MS/MS-seeded gap filling and repository execution are MassCubeX additions.
-These extensions can change feature counts relative to stock MassCube.
+As of v0.18.0, MassCubeX uses native `float64` preprocessing, scale-invariant
+robust MS1 noise estimation, weighted-`m/z` tracing with physical gap limits,
+non-overlapping valley segmentation with smooth multi-isomer preservation,
+MAP MS/MS association, and dual-step (`+1/z`, `+2/z`) DAG isotope/adduct/ISF
+grouping. See [algorithm changes](docs/UPSTREAM_COMPARISON.md).
 
 [CLI reference](docs/USAGE.md) · [Methods](docs/METHODS.md) ·
 [Calibration](docs/AUTO_TUNING.md) · [Ion grouping](docs/ION_GROUPING.md) ·

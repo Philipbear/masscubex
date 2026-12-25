@@ -153,7 +153,12 @@ def test_optical_content_does_not_change_mass_feature_table(sample_file, tmp_pat
     )
     result = process_file(sample_file, tmp_path / "mixed.parquet")
     assert result.ms1_scans == baseline.ms1_scans
-    assert list(iter_feature_rows(result.output)) == list(iter_feature_rows(baseline.output))
+    got_rows = list(iter_feature_rows(result.output))
+    base_rows = list(iter_feature_rows(baseline.output))
+    assert [{k: v for k, v in r.items() if k != "apex_scan_index"} for r in got_rows] == [
+        {k: v for k, v in r.items() if k != "apex_scan_index"} for r in base_rows
+    ]
+    assert [r["apex_scan_index"] for r in got_rows] == [r["apex_scan_index"] + 1 for r in base_rows]
     metadata = json.loads(Path(result.output + ".json").read_text())
     assert metadata["acquisition"]["non_ms_spectra_inspected"] == 2
     assert metadata["acquisition"]["ms_levels"] == {"1": 9}

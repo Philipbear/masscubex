@@ -1,23 +1,30 @@
-"""MassCube's strongest-first isotope, adduct and source-fragment grouping.
+"""Dual-step (+1/z, +2/z) DAG isotope envelope and adduct/neutral-loss/ISF grouping.
 
-Adapted from huaxuyu/masscube 356748ede691862b9a87f67812db5e728a703b9d.
-Feature IDs stay in extraction order; only the processing order is sorted.
-The configurable ion catalog replaces upstream's hard-coded dictionaries.
+Key design guarantees:
+- Full float64 mass arithmetic and NumPy 1.x/2.x batched CSR candidate discovery.
+- Dual-step (+1/z, +2/z) nuclear mass-defect bands with file-tuned differential
+  tolerances (handles Cl/Br/S missing M+1 and M+2/M+4 > M+0, rejects +H2 pairs).
+- Charge-consistent resolution (z=3, 2, 1) with fractional-step requirement and
+  mass/precision guards preventing +2/(z=2) collisions and Q-TOF z=2/3 inflation.
+- Minimum 3 shared positive EIC scans required for correlation (never n<3 -> 1.0).
+- Clean reassignment resetting stale flags and propagating child isotope envelopes.
+- Distinct neutral_loss relation and strict frag_mz < anchor.mz for ISF.
 """
 
-from math import isfinite
 from collections import defaultdict
+import math
 
 import numpy as np
 from numba import njit
 
 from .adducts import catalog, selected_adducts
 from .grouping_queries import anchor_snapshot, snapshot_queries, static_query_index, target_tables
+from .mass_tolerance import mass_radius
 from .measurements import pearson_correlation
+from .tuning import config_for
 
 
-FLOAT32 = np.dtype(np.float32)
-FLOAT64 = np.dtype(np.float64)
+C13_DELTA = 1.003354835
 
 
 @njit(cache=True, nogil=True)
@@ -29,8 +36,6 @@ def _matching_candidates(
     upper,
     target,
     tolerance,
-    subtract_float32,
-    compare_float32,
     assigned_epoch,
     epoch,
     snapshot,
@@ -41,26 +46,18 @@ def _matching_candidates(
     rt_radius,
     priority,
 ):
-    """Search and filter without temporary mass arrays, using NumPy's dtypes.
-
-    The caller resolves scalar promotion for its installed NumPy version.
-    Explicit float32 rounding reproduces subtraction before comparison;
-    float64 values are retained when NumPy promotes either operation.
-    """
+    """Search and filter float64 mass/RT/eligibility candidates."""
     first = np.searchsorted(sorted_masses, lower)
     stop = np.searchsorted(sorted_masses, upper, side="right")
     if stop <= first:
         return np.empty(0, dtype=np.int64)
     selected = np.empty(stop - first, dtype=np.int64)
     count = 0
-    limit = float(np.float32(tolerance)) if compare_float32 else tolerance
     for i in range(first, stop):
         candidate = sorted_ids[i]
-        if subtract_float32:
-            distance = float(abs(np.float32(masses[candidate] - np.float32(target))))
-        else:
-            distance = abs(float(masses[candidate]) - target)
-        if not distance < limit:
+        if candidate == anchor:
+            continue
+        if not abs(masses[candidate] - target) < tolerance:
             continue
         eligible = assigned_epoch[candidate] < 0 or (
             snapshot and assigned_epoch[candidate] == epoch
@@ -83,15 +80,12 @@ def _matching_candidates(
 def _eligible_candidates(
     ids, assigned_epoch, epoch, snapshot, polarities, observed, apices, anchor, rt_radius, priority
 ):
-    """Filter the mass-matched slice with upstream eligibility and RT rules.
-
-    Mass arithmetic stays in NumPy. This loop only replaces Python object
-    lookups; RT arithmetic is float64 without fastmath. Priority values are
-    unique, so their ordering is identical to the stable Python sort.
-    """
+    """Filter pre-selected mass candidates with eligibility and RT rules."""
     selected = np.empty(len(ids), dtype=np.int64)
     count = 0
     for candidate in ids:
+        if candidate == anchor:
+            continue
         eligible = assigned_epoch[candidate] < 0 or (
             snapshot and assigned_epoch[candidate] == epoch
         )
@@ -110,23 +104,21 @@ def _eligible_candidates(
 
 
 def warmup_matching():
-    """Compile both query paths once before a long-lived file worker starts."""
-    masses = np.array([100.0], dtype=np.float32)
-    ids = np.array([0], dtype=np.int64)
-    epochs = np.array([-1], dtype=np.int64)
-    polarities = np.array([1], dtype=np.int8)
-    observed = np.array([True])
-    apices = np.array([0.0])
+    """Compile query kernels once before a long-lived file worker starts."""
+    masses = np.array([100.0, 122.0], dtype=np.float64)
+    ids = np.array([0, 1], dtype=np.int64)
+    epochs = np.array([-1, -1], dtype=np.int64)
+    polarities = np.array([1, 1], dtype=np.int8)
+    observed = np.array([True, True])
+    apices = np.array([0.0, 0.0])
     _matching_candidates(
-        masses.astype(np.float64),
+        masses,
         ids,
         masses,
         99.99,
         100.01,
         100.0,
         0.01,
-        True,
-        True,
         epochs,
         1,
         True,
@@ -134,54 +126,316 @@ def warmup_matching():
         observed,
         apices,
         0,
-        0.05,
+        3.0,
         ids,
     )
-    _eligible_candidates(ids, epochs, 1, True, polarities, observed, apices, 0, 0.05, ids)
-    if int(np.__version__.split(".")[0]) == 1:
-        static_query_index(
-            np.array([100.0]), ids, np.array([100.0], dtype=np.float32),
-            np.array([[101.0]]), polarities, observed, apices, 1, 0.05, ids, 0.01, 0.0,
-        )
-        anchor_snapshot(
-            np.array([0], dtype=np.int32), np.array([0, 1], dtype=np.int32), epochs, 0, 1
-        )
+    _eligible_candidates(ids, epochs, 1, True, polarities, observed, apices, 0, 3.0, ids)
+    static_query_index(
+        masses,
+        ids,
+        masses,
+        np.array([[122.0], [100.0]], dtype=np.float64),
+        polarities,
+        observed,
+        apices,
+        1,
+        3.0,
+        ids,
+        0.01,
+        0.0,
+    )
+    anchor_snapshot(
+        np.array([0], dtype=np.int32), np.array([0, 1], dtype=np.int32), epochs, 0, 1
+    )
+    snapshot_queries(
+        masses,
+        ids,
+        masses,
+        np.array([122.0]),
+        np.array([0.01]),
+        np.array([121.99]),
+        np.array([122.01]),
+        epochs,
+        polarities,
+        observed,
+        apices,
+        0,
+        3.0,
+        ids,
+    )
 
 
 def trace_correlation(a, b):
-    """Upstream shared-positive-scan Pearson rule, paired by acquisition time.
-
-    Upstream returns 1 for fewer than three shared observations. Constant
-    traces with >=3 observations return NaN and cannot pass the grouping gate.
-    """
+    """Shared-positive-scan Pearson correlation paired by acquisition time."""
     _, ia, ib = np.intersect1d(a[:, 1], b[:, 1], assume_unique=True, return_indices=True)
     x, y = a[ia, 0], b[ib, 0]
     return _positive_correlation(x, y)
 
 
 def _positive_correlation(x, y):
-    """Original Pearson calculation on already aligned acquisition samples."""
+    """Pearson correlation on aligned samples; requires >=3 shared positive scans."""
     keep = (x > 0) & (y > 0)
     n = int(np.count_nonzero(keep))
     if n < 3:
-        return n, 1.0
+        return n, float("nan")
     with np.errstate(invalid="ignore", divide="ignore"):
         return n, float(pearson_correlation(x[keep], y[keep]))
 
 
-def isotope_targets(mass):
-    """Upstream's M+1..M+3 centers, including its first +1 Da offset."""
-    return [(f"M+{i}", mass + 1 + (i - 1) * 1.003355) for i in range(1, 4)]
+def isotope_targets(mass, charge=1):
+    """Exact 13C M+1..M+3 centers for charge state ``charge``."""
+    step = C13_DELTA / abs(charge)
+    return [(f"M+{i}", float(mass) + i * step) for i in range(1, 4)]
+
+
+def _discover_isotope_envelopes(
+    features,
+    masses,
+    apices,
+    heights,
+    polarities,
+    sorted_ids,
+    sorted_masses,
+    config,
+    configs,
+    spectra,
+):
+    """Discover monoisotopic-rooted (+1/z, +2/z) isotope envelopes via DAG components.
+
+    Returns:
+        envelopes: dict[root_idx, list[tuple[node_idx, step, charge, corr, n_pos, target_mz]]]
+        iso_child_root: dict[child_idx, root_idx]  (only for step > 0 members)
+        charge_of: dict[node_idx, int]
+    """
+    n = len(features)
+    if n < 2:
+        return {}, {}, {}
+
+    valid_polarities = {"positive", "negative"}
+    eff_by_pol = {
+        pol: config_for(pol, config, configs)
+        for pol in set(polarities)
+        if pol in valid_polarities
+    }
+    has_tuned = {pol: bool(configs and pol in configs) for pol in eff_by_pol}
+
+    # Cache prepared EIC query per (anchor_idx, eic_tol_rounded) so repeated partner
+    # queries for one peak reuse the scan-time join.
+    prepared_queries = {}
+
+    def eic_corr_pair(u, v):
+        fu, fv = features[u], features[v]
+        if fu.trace is None or fv.trace is None:
+            return 0, float("nan")
+        anchor_idx, partner_idx = (u, v) if heights[u] >= heights[v] else (v, u)
+        fa = features[anchor_idx]
+        times = fa.trace[:, 1]
+        x = fa.trace[:, 0]
+        if len(times) < 3:
+            return 0, float("nan")
+        eff = eff_by_pol[fa.polarity]
+        eic_tol = max(eff.group_eic_mz_tolerance_da, mass_radius(masses[partner_idx], eff, "ms1"))
+        qkey = (anchor_idx, round(eic_tol, 6))
+        query = prepared_queries.get(qkey)
+        if query is None:
+            prepare = getattr(spectra, "prepare_query", None)
+            if prepare is not None:
+                query = prepare(times, fa.polarity, eic_tol)
+            else:
+                def query(mass, _t=times, _p=fa.polarity, _r=eic_tol):
+                    return spectra.eic(mass, _t, _p, _r)
+            prepared_queries[qkey] = query
+        y = query(masses[partner_idx])
+        ordered = len(times) <= 1 or bool(np.all(times[:-1] < times[1:]))
+        if ordered:
+            n_pos, r_pos = _positive_correlation(x, y)
+            if n_pos < 3:
+                return n_pos, float("nan")
+            with np.errstate(invalid="ignore", divide="ignore"):
+                r_full = float(pearson_correlation(x, y))
+        else:
+            n_pos, r_pos = trace_correlation(fa.trace, np.column_stack((y, times)))
+            if n_pos < 3:
+                return n_pos, float("nan")
+            r_full = r_pos
+        best_r = r_pos if math.isfinite(r_pos) else -1.0
+        if math.isfinite(r_full) and r_full > best_r:
+            best_r = r_full
+        return n_pos, best_r
+
+    def diff_tolerance(mz_val, pol):
+        eff = eff_by_pol[pol]
+        if has_tuned[pol]:
+            return math.sqrt(2.0) * mass_radius(mz_val, eff, "ms1")
+        return max(eff.group_mz_tolerance_da, mz_val * eff.group_mz_tolerance_ppm * 1e-6)
+
+    remaining = {
+        i
+        for i in range(n)
+        if polarities[i] in valid_polarities and features[i].scan_count >= 3 and heights[i] > 0
+    }
+    envelopes = {}
+    iso_child_root = {}
+    charge_of = {}
+    iso_corr_z1 = min(0.80, config.group_min_correlation)
+
+    for z in (3, 2, 1):
+        edges = []  # (u, v, step, corr, n_pos, mass_err_abs)
+        min_neutral = 450.0 if z == 3 else 200.0 if z == 2 else 0.0
+        min_corr = max(0.88, config.group_min_correlation) if z > 1 else iso_corr_z1
+        band1_lo, band1_hi = (0.9963, 1.0043) if z == 1 else (0.9980, 1.0045)
+        band2_lo, band2_hi = 1.9950, 2.0045
+
+        for u in remaining:
+            mz_u = masses[u]
+            if z > 1 and z * mz_u < min_neutral:
+                continue
+            pol = polarities[u]
+            eff = eff_by_pol[pol]
+            dtol = diff_tolerance(mz_u, pol)
+            eps = min(dtol / z, 0.006 / z) if z > 1 else dtol
+            rt_tol = min(eff.group_rt_tolerance, 1.5) if z > 1 else eff.group_rt_tolerance
+            max_r1 = max(0.0015 * (z * mz_u) + 0.35, 1.1 if z == 1 else 0.0)
+            min_r1 = 0.02 if z > 1 else 0.0
+
+            # Step +1/z
+            lo1 = mz_u + band1_lo / z - eps
+            hi1 = mz_u + band1_hi / z + eps
+            i0 = int(np.searchsorted(sorted_masses, lo1))
+            i1 = int(np.searchsorted(sorted_masses, hi1, side="right"))
+            for idx in range(i0, i1):
+                v = int(sorted_ids[idx])
+                if v == u or v not in remaining or polarities[v] != pol:
+                    continue
+                if abs(apices[v] - apices[u]) > rt_tol:
+                    continue
+                ratio = heights[v] / heights[u]
+                if not (min_r1 <= ratio <= max_r1):
+                    continue
+                n_pos, r = eic_corr_pair(u, v)
+                if n_pos >= 3 and math.isfinite(r) and r >= min_corr:
+                    dm_err = abs((masses[v] - mz_u) - C13_DELTA / z)
+                    edges.append((u, v, 1, r, n_pos, dm_err))
+
+            # Step +2/z (for z>1, only retained if component also contains a fractional +1/z edge)
+            lo2 = mz_u + band2_lo / z - eps
+            hi2 = mz_u + band2_hi / z + eps
+            j0 = int(np.searchsorted(sorted_masses, lo2))
+            j1 = int(np.searchsorted(sorted_masses, hi2, side="right"))
+            for idx in range(j0, j1):
+                v = int(sorted_ids[idx])
+                if v == u or v not in remaining or polarities[v] != pol:
+                    continue
+                if abs(apices[v] - apices[u]) > rt_tol:
+                    continue
+                ratio = heights[v] / heights[u]
+                if ratio > 6.0:
+                    continue
+                n_pos, r = eic_corr_pair(u, v)
+                if n_pos >= 3 and math.isfinite(r) and r >= min_corr:
+                    dm_err = abs((masses[v] - mz_u) - (2.0 * C13_DELTA) / z)
+                    edges.append((u, v, 2, r, n_pos, dm_err))
+
+        if not edges:
+            continue
+
+        if z > 1:
+            # Require at least one genuine fractional +1/z edge per component so
+            # +2/(z=2) == +1.00 Da can never collide with z=1 (+13C).
+            step1_nodes = set()
+            for u, v, st, _, _, _ in edges:
+                if st == 1:
+                    step1_nodes.add(u)
+                    step1_nodes.add(v)
+            edges = [e for e in edges if (e[0] in step1_nodes or e[1] in step1_nodes)]
+            if not edges:
+                continue
+
+        adj = defaultdict(list)
+        out_adj = defaultdict(list)
+        nodes_in_graph = set()
+        for u, v, st, r, n_pos, dm_err in edges:
+            adj[u].append(v)
+            adj[v].append(u)
+            out_adj[u].append((v, st, r, n_pos, dm_err))
+            nodes_in_graph.add(u)
+            nodes_in_graph.add(v)
+
+        visited = set()
+        for start in sorted(nodes_in_graph, key=lambda i: masses[i]):
+            if start in visited:
+                continue
+            comp = []
+            stack = [start]
+            visited.add(start)
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nxt in adj[cur]:
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        stack.append(nxt)
+            comp.sort(key=lambda i: masses[i])
+            if z > 1:
+                comp_set = set(comp)
+                has_step1 = any(
+                    st == 1 and v in comp_set for u in comp for v, st, _, _, _ in out_adj[u]
+                )
+                if not has_step1:
+                    continue
+            root = comp[0]
+            # Topological reachability from root (masses strictly increase along edges).
+            # Select at most one best node per integer step k > 0 to avoid duplicate slots.
+            reached_step = {root: 0}
+            best_for_step = {}  # step -> (rank_tuple, node, corr, n_pos, target_mz)
+            confirmed_nodes = {root}
+            for u in comp:
+                if u not in confirmed_nodes:
+                    continue
+                su = reached_step[u]
+                for v, st, r, n_pos, dm_err in out_adj[u]:
+                    step_v = su + st
+                    rt_diff = abs(apices[v] - apices[u])
+                    rank = (r, -rt_diff, -dm_err, heights[v])
+                    prev = best_for_step.get(step_v)
+                    if prev is None or rank > prev[0]:
+                        target_mz = masses[root] + step_v * (C13_DELTA / z)
+                        best_for_step[step_v] = (rank, v, r, n_pos, target_mz)
+                # Commit the immediate next step(s) so downstream chains only extend
+                # from the winning node at each step.
+                for next_step in (su + 1, su + 2):
+                    if next_step in best_for_step:
+                        win_node = best_for_step[next_step][1]
+                        if win_node not in reached_step:
+                            reached_step[win_node] = next_step
+                            confirmed_nodes.add(win_node)
+            # Finalize unique winning nodes per step (resolve any node appearing at >1 step).
+            chosen = {}
+            for step_k, (rank, node, r, n_pos, target_mz) in sorted(best_for_step.items()):
+                if node == root:
+                    continue
+                prev_choice = chosen.get(node)
+                if prev_choice is None or rank > prev_choice[0]:
+                    chosen[node] = (rank, step_k, r, n_pos, target_mz)
+            members = sorted(
+                [(node, step_k, z, r, n_pos, target_mz) for node, (_, step_k, r, n_pos, target_mz) in chosen.items()],
+                key=lambda item: item[1],
+            )
+            if not members:
+                continue
+            envelopes[root] = members
+            charge_of[root] = z
+            remaining.discard(root)
+            for node, _, zz, _, _, _ in members:
+                iso_child_root[node] = root
+                charge_of[node] = zz
+                remaining.discard(node)
+
+    return envelopes, iso_child_root, charge_of
 
 
 def group_ions(features, records, config, stats, configs=None, *, spectra=None):
-    """Greedily group features, starting from the most intense ungrouped ion.
-
-    Enumerate ordinary/water-loss forms from the anchor's assumed [M+H]+ or
-    [M-H]- neutral mass. Only its best MS2 supplies fragment masses. Preserve
-    upstream's candidate-mask snapshot within an anchor; a later assignment
-    replaces that row's earlier link rather than exporting alternatives.
-    """
+    """Discover DAG isotope envelopes, then greedily group adducts, neutral losses and ISF."""
     stats.update(
         adduct_relations=0,
         neutral_loss_relations=0,
@@ -195,122 +449,88 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
         raise ValueError("Ion grouping requires retained feature traces")
     if spectra is None:
         raise ValueError("Ion grouping requires processed MS1 spectra for EIC extraction")
+
     rules = selected_adducts(config.adduct_ids, config.custom_adducts)
     defaults = {"positive": catalog()[1], "negative": catalog()[5]}
     rules_by_polarity = {
         polarity: [r for r in rules if r.polarity == polarity and r.name != base.name]
         for polarity, base in defaults.items()
     }
-    masses = np.array([f.mz for f in features], dtype=np.float32)
-    apices = np.array([f.rt_apex_seconds / 60.0 for f in features])
-    heights = np.array([f.peak_height or 0.0 for f in features])
+    masses = np.array([f.mz for f in features], dtype=np.float64)
+    apices = np.array([f.rt_apex_seconds for f in features], dtype=np.float64)
+    heights = np.array([f.peak_height or 0.0 for f in features], dtype=np.float64)
+    polarities = [f.polarity for f in features]
     polarity_codes = np.array(
-        [{"positive": 1, "negative": -1}.get(f.polarity, 0) for f in features], dtype=np.int8
+        [{"positive": 1, "negative": -1}.get(p, 0) for p in polarities], dtype=np.int8
     )
-    observed = np.array([f.scan_count > 0 for f in features])
+    observed = np.array([f.scan_count > 0 for f in features], dtype=np.bool_)
     order = np.argsort(-heights, kind="stable")
     priority = np.empty(len(order), dtype=np.int64)
     priority[order] = np.arange(len(order))
     sorted_ids = np.argsort(masses, kind="stable")
-    # searchsorted promotes a float32 array to each float64 query's dtype.
-    # Convert the index once, not the whole feature array for every candidate.
-    # This exact float32 -> float64 embedding changes no mass decisions below.
-    sorted_masses = masses[sorted_ids].astype(np.float64)
-    search_mass = sorted_masses.searchsorted
-    # A generation records membership in the anchor's original candidate mask.
-    # Children assigned during this anchor remain eligible for later rules;
-    # previous anchors and the current anchor itself do not. This is the same
-    # snapshot as ~assigned.copy(), without copying every feature per anchor.
-    assigned_epoch = np.full(len(features), -1, dtype=np.int64)
-    epoch = 0
-    # Most ions have no relationships. Allocate lists only when evidence exists.
-    links = defaultdict(list)
-    parent_of = {}
-    index_padding = 2 * np.finfo(np.float32).eps
-    rt_radius = config.group_rt_tolerance / 60.0
-    tables = target_tables(
-        masses, rules_by_polarity, defaults, config, {f.polarity for f in features}
-    )
-    indices = {}
-    for polarity, table in tables.items():
-        if (
-            np.isfinite(table).all() and np.max(np.abs(table), initial=0) < 1e20
-            and config.group_mz_tolerance_ppm < 1e12
-        ):
-            packed, offsets = static_query_index(
-                sorted_masses, sorted_ids, masses, table, polarity_codes, observed,
-                apices, 1 if polarity == "positive" else -1, rt_radius, priority,
-                config.group_mz_tolerance_da, config.group_mz_tolerance_ppm,
-            )
-            if len(offsets):
-                indices[polarity] = packed, offsets, table.shape[1]
-    # NumPy 1.x has value-dependent scalar promotion, while NumPy 2.x treats
-    # NumPy scalar dtypes as strong. Ask NumPy rather than assuming either rule.
-    constant_comparison = (
-        np.result_type(FLOAT32, config.group_mz_tolerance_da)
-        if config.group_mz_tolerance_ppm == 0
-        else None
-    )
-    ordinary_scalar_queries = (
-        int(np.__version__.split(".")[0]) == 1
-        and type(config.group_mz_tolerance_da) is float
-        and constant_comparison == FLOAT32
+    sorted_masses = masses[sorted_ids]
+
+    # Stage 1: Dual-step (+1/z, +2/z) DAG isotope envelope discovery.
+    envelopes, iso_child_root, charge_of = _discover_isotope_envelopes(
+        features,
+        masses,
+        apices,
+        heights,
+        polarities,
+        sorted_ids,
+        sorted_masses,
+        config,
+        configs,
+        spectra,
     )
 
-    def matches(target, anchor, snapshot=False):
-        tolerance = max(config.group_mz_tolerance_da, target * config.group_mz_tolerance_ppm * 1e-6)
-        # Expand only the index preselection; the decision uses upstream's
-        # float32 array subtraction and strict tolerance below.
-        padding = index_padding * abs(target)
-        lower, upper = target - tolerance - padding, target + tolerance + padding
-        if ordinary_scalar_queries and type(target) in (float, np.float64) and abs(target) < 1e20:
-            # NumPy 1.x safely promotes these bounded scalar values to float32.
-            # The default fixed-Da query needs no repeated dtype resolution.
-            subtract_dtype = compare_dtype = FLOAT32
-        else:
-            subtract_dtype = np.result_type(FLOAT32, target)
-            compare_dtype = (
-                constant_comparison
-                if constant_comparison is not None and subtract_dtype == FLOAT32
-                else np.result_type(subtract_dtype, tolerance)
-            )
+    # Pre-build float64 batched CSR query indices (active on BOTH NumPy 1.x & 2.x).
+    present_polarities = {p for p in polarities if p in defaults}
+    tables = target_tables(masses, rules_by_polarity, defaults, config, present_polarities)
+    indices = {}
+    for polarity, table in tables.items():
+        eff = config_for(polarity, config, configs)
         if (
-            subtract_dtype in (FLOAT32, FLOAT64)
-            and compare_dtype in (FLOAT32, FLOAT64)
-            and isfinite(lower)
-            and isfinite(upper)
+            np.isfinite(table).all()
+            and np.max(np.abs(table), initial=0) < 1e20
+            and eff.group_mz_tolerance_ppm < 1e12
         ):
-            return _matching_candidates(
+            packed, offsets = static_query_index(
                 sorted_masses,
                 sorted_ids,
                 masses,
-                float(lower),
-                float(upper),
-                float(target),
-                float(tolerance),
-                subtract_dtype == FLOAT32,
-                compare_dtype == FLOAT32,
-                assigned_epoch,
-                epoch,
-                snapshot,
+                table,
                 polarity_codes,
                 observed,
                 apices,
-                anchor,
-                rt_radius,
+                1 if polarity == "positive" else -1,
+                float(eff.group_rt_tolerance),
                 priority,
-            ).tolist()
-        # Retain NumPy's behavior for unusual externally supplied scalar dtypes.
-        first = search_mass(lower)
-        stop = search_mass(upper, side="right")
-        if first == stop:
+                float(eff.group_mz_tolerance_da),
+                float(eff.group_mz_tolerance_ppm),
+            )
+            if len(offsets):
+                indices[polarity] = packed, offsets, table.shape[1]
+
+    assigned_epoch = np.full(len(features), -1, dtype=np.int64)
+    epoch = 0
+    links = defaultdict(list)
+    parent_of = {}
+    children_isotopes = defaultdict(list)
+
+    def matches(target, anchor, eff, snapshot=False):
+        tolerance = max(eff.group_mz_tolerance_da, target * eff.group_mz_tolerance_ppm * 1e-6)
+        lower, upper = target - tolerance, target + tolerance
+        if not (math.isfinite(lower) and math.isfinite(upper)):
             return []
-        ids = sorted_ids[first:stop]
-        ids = ids[np.abs(masses[ids] - target) < tolerance]
-        if not len(ids):
-            return []
-        return _eligible_candidates(
-            ids,
+        return _matching_candidates(
+            sorted_masses,
+            sorted_ids,
+            masses,
+            float(lower),
+            float(upper),
+            float(target),
+            float(tolerance),
             assigned_epoch,
             epoch,
             snapshot,
@@ -318,11 +538,56 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
             observed,
             apices,
             anchor,
-            rt_radius,
+            float(eff.group_rt_tolerance),
             priority,
         ).tolist()
 
+    def attach_envelope(root_idx):
+        """Attach a monoisotopic root's DAG isotope envelope to its current group/adduct."""
+        members = envelopes.get(root_idx)
+        if not members:
+            return
+        root_feat = features[root_idx]
+        children_isotopes[root_idx].clear()
+        for child_idx, step_k, z, corr, n_pos, target_mz in members:
+            prev = parent_of.get(child_idx)
+            if prev is not None and prev != root_idx:
+                links[prev] = [
+                    lk for lk in links[prev] if lk["partner_feature_id"] != child_idx + 1
+                ]
+                links[child_idx] = [
+                    lk for lk in links[child_idx] if lk["partner_feature_id"] != prev + 1
+                ]
+            parent_of[child_idx] = root_idx
+            assigned_epoch[child_idx] = epoch
+            cf = features[child_idx]
+            cf.group_id = root_feat.group_id
+            cf.adduct = root_feat.adduct
+            cf.charge = z
+            cf.is_isotope = True
+            cf.isotope_state = f"M+{step_k}"
+            if config.group_isf:
+                cf.is_in_source_fragment = False
+            children_isotopes[root_idx].append(child_idx)
+            # Avoid duplicate links if re-propagating adduct update for same parent
+            existing = any(
+                lk["partner_feature_id"] == child_idx + 1 and lk["relation"] == "isotope"
+                for lk in links[root_idx]
+            )
+            if not existing:
+                proof = dict(
+                    relation="isotope",
+                    status="assigned",
+                    isotope_state=f"M+{step_k}",
+                    correlation=float(corr),
+                    shared_scans=int(n_pos),
+                    mass_error_ppm=float((masses[child_idx] - target_mz) / target_mz * 1e6),
+                )
+                links[root_idx].append({**proof, "partner_feature_id": child_idx + 1})
+                links[child_idx].append({**proof, "partner_feature_id": root_idx + 1})
+
     def own(child, parent):
+        """Assign ``child`` under ``parent`` and cleanly reset any stale role flags."""
         previous = parent_of.get(child)
         if previous is not None:
             links[previous] = [
@@ -333,131 +598,180 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
             ]
         parent_of[child] = parent
         assigned_epoch[child] = epoch
-        features[child].group_id = features[parent].group_id
+        cf = features[child]
+        cf.group_id = features[parent].group_id
+        cf.is_isotope = False
+        cf.isotope_state = "M+0"
+        if config.group_isf:
+            cf.is_in_source_fragment = False
 
-    def add_isotope(parent, child, state, target):
-        own(child, parent)
-        f, p = features[child], features[parent]
-        f.adduct, f.is_isotope, f.isotope_state = p.adduct, True, state
-        proof = dict(
-            relation="isotope",
-            status="assigned",
-            isotope_state=state,
-            mass_error_ppm=float((masses[child] - target) / target * 1e6),
-        )
-        links[parent].append({**proof, "partner_feature_id": child + 1})
-        links[child].append({**proof, "partner_feature_id": parent + 1})
-        stats["isotope_relations"] += 1
-
-    for f in features:
-        f.adduct = defaults[f.polarity].name if f.polarity in defaults else None
-        f.group_id = None
-        f.isotope_state = "M+0" if f.polarity in defaults else None
-        f.is_isotope = False if f.polarity in defaults else None
-        f.is_in_source_fragment = False if config.group_isf and f.polarity in defaults else None
+    for i, f in enumerate(features):
+        if f.polarity in defaults:
+            z = charge_of.get(i, abs(defaults[f.polarity].charge))
+            f.charge = z
+            if z > 1:
+                f.adduct = f"[M+{z}H]{z}+" if f.polarity == "positive" else f"[M-{z}H]{z}-"
+            else:
+                f.adduct = defaults[f.polarity].name
+            f.group_id = None
+            f.isotope_state = "M+0"
+            f.is_isotope = False
+            f.is_in_source_fragment = False if config.group_isf else None
+        else:
+            f.adduct = None
+            f.charge = None
+            f.group_id = None
+            f.isotope_state = None
+            f.is_isotope = None
+            f.is_in_source_fragment = None
 
     for anchor in order:
         anchor = int(anchor)
         f = features[anchor]
         if assigned_epoch[anchor] >= 0 or f.polarity not in defaults:
             continue
-        assigned_epoch[anchor] = epoch
+        # Never allow a confirmed DAG isotope child (e.g. intense Br2 M+2) to start
+        # a competing anchor before its monoisotopic M+0 root.
+        if anchor in iso_child_root:
+            continue
         epoch += 1
+        assigned_epoch[anchor] = epoch
         stats["ion_groups"] += 1
-        f.group_id, f.isotope_state = stats["ion_groups"], "M+0"
+        f.group_id = stats["ion_groups"]
+        f.isotope_state = "M+0"
+        f.is_isotope = False
         if not f.scan_count:
             continue
+        attach_envelope(anchor)
+        anchor_iso_set = set(children_isotopes.get(anchor, ()))
+        eff = config_for(f.polarity, config, configs)
         base = defaults[f.polarity]
         table = tables.get(f.polarity)
         index = indices.get(f.polarity)
         packed = offsets = None
-        if index is not None:
-            packed, offsets = anchor_snapshot(*index[:2], assigned_epoch, anchor, index[2])
-        neutral = base.neutral_mass(masses[anchor]) if table is None else None
-        ions = [
-            (i, rule.name, float(rule.mz(neutral)) if table is None else float(table[anchor, i]), None)
-            for i, rule in enumerate(rules_by_polarity[f.polarity], 3)
-            if index is None or offsets[i] != offsets[i + 1]
-        ]
-        best = None if not f._ms2_records else next(
-            (
-                records[i]
-                for i in f._ms2_records
-                if records[i].spectrum_index == f.best_ms2_spectrum_index
-            ),
-            None,
+        if f.charge and f.charge > 1:
+            # Confirmed multiply-charged anchors do not follow z=1 [M+H]+/[M-H]-
+            # adduct/dimer formulas (prevents [M+2H]2+ from claiming [M+H]+ as [2M+H]+).
+            neutral = None
+            ions = []
+        else:
+            if index is not None:
+                packed, offsets = anchor_snapshot(*index[:2], assigned_epoch, anchor, index[2])
+            neutral = base.neutral_mass(masses[anchor]) if table is None else None
+            ions = [
+                (
+                    i,
+                    rule,
+                    float(rule.mz(neutral)) if table is None else float(table[anchor, i]),
+                    None,
+                )
+                for i, rule in enumerate(rules_by_polarity[f.polarity])
+                if index is None or offsets[i] != offsets[i + 1]
+            ]
+        best = (
+            None
+            if not f._ms2_records
+            else next(
+                (
+                    records[i]
+                    for i in f._ms2_records
+                    if records[i].spectrum_index == f.best_ms2_spectrum_index
+                ),
+                None,
+            )
         )
         if config.group_isf and best is not None and best.mz is not None:
-            fragment_query = 3 + len(rules_by_polarity[f.polarity])
+            fragment_query = len(rules_by_polarity[f.polarity])
+            max_frag_mz = masses[anchor] - max(0.5, mass_radius(masses[anchor], eff, "ms1"))
             ions.extend(
-                (fragment_query + k, None, float(mass), k) for k, mass in enumerate(best.mz)
+                (fragment_query + k, None, float(mass), k)
+                for k, mass in enumerate(best.mz)
+                if float(mass) < max_frag_mz
             )
-        initial_isotopes = isotope_targets(masses[anchor])
-        if table is not None and index is None:
-            targets = np.array([target for _, target in initial_isotopes] + [ion[2] for ion in ions])
+        if table is not None and index is None and ions:
+            targets = np.array([ion[2] for ion in ions], dtype=np.float64)
             limits = np.maximum(
-                config.group_mz_tolerance_da, targets * config.group_mz_tolerance_ppm * 1e-6
+                eff.group_mz_tolerance_da, targets * eff.group_mz_tolerance_ppm * 1e-6
             )
-            padding = index_padding * np.abs(targets)
-            lower, upper = targets - limits - padding, targets + limits + padding
+            lower, upper = targets - limits, targets + limits
             if (
-                np.isfinite(lower).all() and np.isfinite(upper).all()
+                np.isfinite(lower).all()
+                and np.isfinite(upper).all()
                 and np.max(np.abs(targets), initial=0) < 1e20
                 and np.max(limits, initial=0) < 1e20
             ):
                 packed, offsets = snapshot_queries(
-                    sorted_masses, sorted_ids, masses, targets, limits, lower, upper,
-                    assigned_epoch, polarity_codes, observed, apices, anchor, rt_radius, priority,
+                    sorted_masses,
+                    sorted_ids,
+                    masses,
+                    targets,
+                    limits,
+                    lower,
+                    upper,
+                    assigned_epoch,
+                    polarity_codes,
+                    observed,
+                    apices,
+                    anchor,
+                    float(eff.group_rt_tolerance),
+                    priority,
                 )
                 if not len(offsets):
                     offsets = None
-        for i, (state, target) in enumerate(initial_isotopes):
-            candidates = (
-                matches(target, anchor, snapshot=True) if offsets is None
-                else packed[offsets[i]:offsets[i + 1]]
-            )
-            for child in candidates:
-                add_isotope(anchor, int(child), state, target)
+
         times = f.trace[:, 1]
         ordered_times = None
-        eic_query = None
-        for query, ion, target, product in ions:
+        eic_queries = {}
+
+        def get_eic(partner_mz):
+            eic_tol = max(eff.group_eic_mz_tolerance_da, mass_radius(partner_mz, eff, "ms1"))
+            qkey = round(eic_tol, 6)
+            query = eic_queries.get(qkey)
+            if query is None:
+                prepare = getattr(spectra, "prepare_query", None)
+                if prepare is not None:
+                    query = prepare(times, f.polarity, eic_tol)
+                else:
+                    def query(mass, _r=eic_tol):
+                        return spectra.eic(mass, times, f.polarity, _r)
+                eic_queries[qkey] = query
+            return query(partner_mz)
+
+        for query_idx, rule, target, product in ions:
             if target <= 0:
                 continue
             candidates = (
-                matches(target, anchor, snapshot=True)
-                if offsets is None or (index is not None and query >= index[2])
-                else packed[offsets[query]:offsets[query + 1]]
+                matches(target, anchor, eff, snapshot=True)
+                if offsets is None or (index is not None and query_idx >= index[2])
+                else packed[offsets[query_idx] : offsets[query_idx + 1]]
             )
-            if not len(candidates):
+            # Exclude this anchor's own isotope children, isotope children of other roots,
+            # and (for adduct rules) features whose confirmed envelope charge disagrees.
+            candidates = [
+                int(c)
+                for c in candidates
+                if int(c) not in anchor_iso_set
+                and int(c) not in iso_child_root
+                and (
+                    rule is None
+                    or int(c) not in charge_of
+                    or charge_of[int(c)] == abs(rule.charge)
+                )
+            ]
+            if not candidates:
                 continue
-            # Test only the nearest RT candidate. Ties follow descending height.
-            child = int(min(candidates, key=lambda j: abs(apices[j] - apices[anchor])))
-            if eic_query is None:
-                # Reuse the scan-time join for all partners of this anchor.
-                prepare = getattr(spectra, "prepare_query", None)
-                if prepare is not None:
-                    eic_query = prepare(times, f.polarity, config.group_eic_mz_tolerance_da)
-                else:
-                    def eic_query(mass):
-                        return spectra.eic(
-                            mass, times, f.polarity, config.group_eic_mz_tolerance_da
-                        )
-            y = eic_query(masses[child])
-            # The EIC is sampled on the anchor's own time grid. For normal,
-            # strictly increasing traces the intersection is the identity.
-            # Keep the general path for externally supplied unordered traces.
+            child = min(candidates, key=lambda j: abs(apices[j] - apices[anchor]))
+            y = get_eic(masses[child])
             if ordered_times is None:
-                ordered_times = np.all(times[:-1] < times[1:])
+                ordered_times = len(times) <= 1 or bool(np.all(times[:-1] < times[1:]))
             if ordered_times:
                 count, correlation = _positive_correlation(f.trace[:, 0], y)
             else:
                 count, correlation = trace_correlation(f.trace, np.column_stack((y, times)))
-            if not correlation > config.group_min_correlation:
+            if count < 3 or not math.isfinite(correlation) or not correlation > config.group_min_correlation:
                 continue
             own(child, anchor)
             g = features[child]
-            g.adduct = ion if ion is not None else f.adduct
             error = float((masses[child] - target) / target * 1e6)
             proof = dict(
                 status="assigned",
@@ -465,18 +779,32 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
                 shared_scans=int(count),
                 mass_error_ppm=error,
             )
-            if ion is not None:
+            if rule is not None:
+                g.adduct = rule.name
+                if child not in charge_of:
+                    g.charge = abs(rule.charge)
                 if neutral is None:
                     neutral = base.neutral_mass(masses[anchor])
-                proof.update(relation="adduct", neutral_mass=float(neutral))
+                rel_kind = "neutral_loss" if rule.kind == "neutral_loss" else "adduct"
+                proof.update(relation=rel_kind, neutral_mass=float(neutral))
                 links[anchor].append(
-                    {**proof, "partner_feature_id": child + 1, "ion": f.adduct, "partner_ion": ion}
+                    {
+                        **proof,
+                        "partner_feature_id": child + 1,
+                        "ion": f.adduct,
+                        "partner_ion": rule.name,
+                    }
                 )
                 links[child].append(
-                    {**proof, "partner_feature_id": anchor + 1, "ion": ion, "partner_ion": f.adduct}
+                    {
+                        **proof,
+                        "partner_feature_id": anchor + 1,
+                        "ion": rule.name,
+                        "partner_ion": f.adduct,
+                    }
                 )
-                stats["adduct_relations"] += 1
             else:
+                g.adduct = f.adduct
                 g.is_in_source_fragment = True
                 proof.update(
                     relation="in_source_fragment",
@@ -495,19 +823,29 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
                 )
                 links[anchor].append({**proof, "role": "parent", "partner_feature_id": child + 1})
                 links[child].append({**proof, "role": "fragment", "partner_feature_id": anchor + 1})
-                stats["isf_relations"] += 1
-            for state, isotope_mass in isotope_targets(masses[child]):
-                for isotope in matches(isotope_mass, anchor):
-                    if heights[isotope] < heights[child] * config.isotope_rel_int_limit:
-                        add_isotope(child, isotope, state, isotope_mass)
+            # Propagate updated group_id and adduct to child's own DAG isotope envelope.
+            attach_envelope(child)
+
+    # Catch any orphan isotope children whose root had scan_count == 0 (should be rare).
+    for i, f in enumerate(features):
+        if f.group_id is None and f.polarity in defaults:
+            stats["ion_groups"] += 1
+            f.group_id = stats["ion_groups"]
 
     for i, feature in enumerate(features):
         feature.ion_relations = tuple(links.get(i, ()))
         feature.trace = None
-    # Count the final relationships, not intermediate overwritten assignments.
-    stats.update(adduct_relations=0, isf_relations=0, isotope_relations=0)
+
+    # Count final surviving relationships (not intermediate overwritten assignments).
+    stats.update(
+        adduct_relations=0,
+        neutral_loss_relations=0,
+        isf_relations=0,
+        isotope_relations=0,
+    )
     counters = {
         "adduct": "adduct_relations",
+        "neutral_loss": "neutral_loss_relations",
         "in_source_fragment": "isf_relations",
         "isotope": "isotope_relations",
     }

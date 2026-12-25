@@ -60,13 +60,14 @@ def discover_ranges(source, config, scan_source=None):
     """Read all MS1 extents by polarity; do not retain arrays or alter MS2 records."""
     ranges = {}
     with closing(
-        scan_source.scans()
+        scan_source.scans(ms2_metadata_only_on_overflow=True)
         if scan_source is not None
         else iter_scans(
             source,
             assume_centroid=config.assume_centroid,
             include_ms2=False,
             ion_mobility_policy=config.ion_mobility_policy,
+            infer_ms1_representation=config.infer_ms1_representation,
         )
     ) as scans:
         for scan in scans:

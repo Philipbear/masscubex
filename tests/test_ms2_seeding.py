@@ -103,7 +103,7 @@ def test_weak_ms1_gapfill_all_ids_widths_and_quantification(tmp_path, format_, p
     assert row["ms1_quant_status"] == "gap_filled"
     assert float(row["peak_height"]) == 4
     assert float(row["peak_area"]) == 15
-    assert "scan_count" not in row
+    assert row["scan_count"] == "7"
     assert row["apex_noise_threshold"] == ""
     assert json.loads(row["ms2_scan_numbers"]) == [102, 103]
     assert row["best_ms2_scan_number"] == "103"
@@ -119,7 +119,7 @@ def test_short_ms1_trace_is_preserved_when_below_min_scan_count(tmp_path):
     spectra.append(mzml_spectrum(3, 1.1, [50], [5], level=2, precursor=precursor_mzml()))
     path = write_mzml(tmp_path / "short.mzML", spectra)
     (row,), _ = outputs(path, tmp_path / "out.tsv", Config(min_scans=3))
-    assert row["feature_origin"] == "ms2_seeded" and "scan_count" not in row
+    assert row["feature_origin"] == "ms2_seeded" and row["scan_count"] == "2"
     assert float(row["peak_height"]) == 20 and float(row["peak_area"]) == 15
 
 
@@ -161,7 +161,7 @@ def test_mixed_polarities_never_share_ms1_evidence(tmp_path):
     path = write_mzml(tmp_path / "polarity.mzML", spectra)
     rows, metadata = outputs(path, tmp_path / "out.tsv")
     assert len(rows) == 3
-    assert [r["peak_height"] for r in rows] == ["10.0", "1000.0", ""]
+    assert [r["peak_height"] for r in rows] == ["10.0000", "1000.0000", ""]
     assert rows[2]["ms1_quant_status"] == "ambiguous_polarity"
     assert metadata["ms2_assigned"] == 3
 
@@ -186,7 +186,7 @@ def test_unusable_precursors_are_explicit_and_seeding_can_be_disabled(tmp_path):
     assert metadata["ms2_assigned"] == 1
     assert [r["reason"] for r in metadata["unassigned_ms2"]] == [
         "missing_precursor_mz",
-        "missing_precursor_mz",
+        "multiple_precursors",
         "missing_retention_time",
     ]
     rows, metadata = outputs(path, tmp_path / "off.tsv", replace(config, ms2_seeded_features=False))
@@ -260,7 +260,7 @@ def test_gapfill_uses_actual_times_and_does_not_integrate_across_long_acquisitio
         tmp_path / "out.tsv",
         Config(min_intensity=10, ms2_gapfill_rt_window=30),
     )
-    assert row["peak_height"] == "2.0" and row["peak_area"] == "0.0"
+    assert row["peak_height"] == "2.0000" and row["peak_area"] == "0.0000"
 
 
 def test_gapfill_window_controls_actual_measurement_and_resume(tmp_path):
@@ -329,7 +329,7 @@ def test_float32_mass_boundary_and_raw_duplicate_centroids_use_maximum_intensity
         Config(min_intensity=100, mz_tolerance_da=0.01, gapfill_mz_tolerance_da=0.01),
     )
     assert row["feature_origin"] == "ms2_seeded"
-    assert row["peak_height"] == "20.0" and row["peak_area"] == "0.0"
+    assert row["peak_height"] == "20.0000" and row["peak_area"] == "0.0000"
 
 
 @pytest.mark.parametrize("executor", ["thread", "process"])

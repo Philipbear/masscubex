@@ -101,7 +101,7 @@ def test_candidate_pool_cannot_be_filled_by_another_region(tmp_path):
         for i in range(41)
     ]
     path = write_mzml(tmp_path / "crowded.mzML", spectra)
-    config = Config(tuning_peak_limit=1024, tuning_max_peaks=20)
+    config = Config(tuning_peak_limit=1024, tuning_max_peaks=20, include_tuning_representatives=True)
     result = calibrate_file(path, config)
     info = result.diagnostics["polarities"]["positive"]
     pools = info["pilot_sampling_regions"]

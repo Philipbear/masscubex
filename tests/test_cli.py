@@ -23,9 +23,9 @@ def test_default_quantification_and_numbered_catalog(capsys):
     assert config["ms2_max_isolation_width"] == 0
     assert config["ms2_seeded_features"] is True
     assert config["ms2_gapfill_rt_window"] == 5
-    assert config["noise_estimator"] == "low_tail"
+    assert config["noise_estimator"] == "robust"
     assert config["noise_fraction"] == 0.10
-    assert config["noise_sigma"] == 3
+    assert config["noise_sigma"] == 3.5
     assert config["noise_window_da"] == 100
     assert config["noise_layout"] == "bins"
     assert config["gapfill_noise_fraction"] == 0.1
@@ -127,7 +127,7 @@ def test_json_configuration_explicit_flags_override_and_custom_ion(tmp_path, cap
         ["--noise-estimator", "unknown"],
         ["--noise-fraction", "0"],
         ["--noise-fraction", "1.01"],
-        ["--noise-sigma", "4"],
+        ["--noise-sigma", "0"],
     ],
 )
 def test_cli_rejects_invalid_settings_before_processing(flags, capsys):
@@ -160,7 +160,7 @@ def test_cli_area_selection_reaches_output(sample_file, tmp_path, capsys):
     with Path(result["output"]).open() as stream:
         (row,) = csv.DictReader(stream, delimiter="\t")
     assert "quant_method" not in row and "intensity" not in row
-    assert row["peak_area"] == "780.0"
+    assert row["peak_area"] == "780.0000"
     assert "peak_height" not in row
     metadata = json.loads(Path(result["output"] + ".json").read_text())
     assert metadata["config"]["quant_method"] == "peak_area"
@@ -195,7 +195,7 @@ def test_cli_optional_columns(sample_file, tmp_path, capsys, output_format):
     assert row["peak_area"] == 780
     assert row["ion_relations"] == []
     assert "apex_noise_threshold" in row and "gaussian_similarity" in row
-    assert "scan_count" not in row
+    assert row["scan_count"] == 9
     metadata = json.loads(Path(result["output"] + ".json").read_text())
     assert metadata["config"]["include_peak_area"] is True
     assert metadata["config"]["include_ion_relations"] is True
@@ -239,15 +239,16 @@ def test_cli_can_disable_optional_columns_from_config(tmp_path, capsys):
 
 def test_cli_defaults_to_parquet_with_compact_columns(sample_file, tmp_path, capsys):
     from masscubex import iter_feature_rows
+    from masscubex.output import FEATURE_COLUMNS
 
     assert main(["extract", str(sample_file), "-o", str(tmp_path / "out")]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["output"].endswith(".parquet")
     (row,) = iter_feature_rows(result["output"])
-    assert len(row) == 15
+    assert len(row) == len(FEATURE_COLUMNS) == 26
     assert row["peak_height"] == 100
+    assert row["scan_count"] == 9
     assert {
-        "scan_count",
         "peak_area",
         "ion_relations",
         "apex_noise_threshold",
@@ -255,10 +256,14 @@ def test_cli_defaults_to_parquet_with_compact_columns(sample_file, tmp_path, cap
     }.isdisjoint(row)
 
 
-def test_cli_rejects_old_non_three_sigma_json_configuration(tmp_path, capsys):
-    path = tmp_path / "old_settings.json"
-    path.write_text(json.dumps({"noise_sigma": 5}))
+def test_cli_accepts_positive_noise_sigma_json_and_rejects_nonpositive(tmp_path, capsys):
+    path = tmp_path / "custom_sigma.json"
+    path.write_text(json.dumps({"noise_sigma": 4.5}))
+    assert main(["extract", "--config", str(path), "--print-config"]) == 0
+    assert json.loads(capsys.readouterr().out)["noise_sigma"] == 4.5
+    bad = tmp_path / "bad_sigma.json"
+    bad.write_text(json.dumps({"noise_sigma": -1}))
     with pytest.raises(SystemExit) as error:
-        main(["extract", "--config", str(path), "--print-config"])
+        main(["extract", "--config", str(bad), "--print-config"])
     assert error.value.code == 2
-    assert "noise_sigma is fixed at 3" in capsys.readouterr().err
+    assert "Invalid noise_sigma" in capsys.readouterr().err

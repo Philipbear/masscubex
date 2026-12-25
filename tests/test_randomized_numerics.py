@@ -8,8 +8,6 @@ from masscubex.noise import estimate_noise
 from masscubex.pipeline import extract_features
 from masscubex.readers import Scan
 from test_noise import brute_force_low_tail
-from test_summary_reuse import reference_segments
-import upstream_masscube as original
 
 
 @pytest.mark.parametrize("seed", range(24))
@@ -21,6 +19,8 @@ def test_randomized_low_tail_matches_sorted_reference(seed):
     intensity = np.round(rng.lognormal(3, 2, n)) * scale
     intensity[::7] = 0
     config = Config(
+        noise_estimator="low_tail",
+        noise_sigma=3.0,
         noise_window_da=[1.0, 50.0, 1000.0][seed % 3],
         noise_fraction=[0.01, 0.05, 0.10, 0.5, 1.0][seed % 5],
         noise_min_neighbors=[2, 5, 8][seed % 3],
@@ -34,7 +34,7 @@ def test_randomized_low_tail_matches_sorted_reference(seed):
 
 
 def oracle_segments(t, y, masses, max_scans, max_seconds):
-    """Known isolated-ion truth: partition observation indices, then integrate zeros."""
+    """Known isolated-ion truth in full float64 precision."""
     observed = np.flatnonzero(y > 0)
     segments = []
     for index in observed:
@@ -51,14 +51,16 @@ def oracle_segments(t, y, masses, max_scans, max_seconds):
         if len(indices) < 2:
             continue
         first, last = indices[0], indices[-1]
-        trace = np.column_stack((
-            masses[first:last + 1], y[first:last + 1],
-            t[first:last + 1], np.zeros(last - first + 1),
-        ))
-        # Independent pinned finalization supplies float32 apex mass and
-        # integer height/area; the partition above remains a hand-built oracle.
-        _, (peak,) = reference_segments(trace, Config(segment=False))
-        result.append((first, last, peak))
+        y_seg = y[first : last + 1]
+        t_seg = t[first : last + 1]
+        m_seg = masses[first : last + 1]
+        apex = int(np.argmax(y_seg))
+        height = float(y_seg[apex])
+        mask = y_seg >= 0.5 * height
+        w = y_seg[mask] / height
+        mz_val = float(np.sum(m_seg[mask] * w) / np.sum(w))
+        area = float(np.sum(np.diff(t_seg) * (y_seg[1:] + y_seg[:-1]) * 0.5))
+        result.append((first, last, mz_val, float(t_seg[apex]), height, area, len(indices)))
     return result
 
 
@@ -75,6 +77,7 @@ def test_randomized_isolated_traces_preserve_mass_height_area_and_gaps(seed):
         auto_tune=False,
         noise_mode="none",
         segment=False,
+        peak_shape_guard=False,
         group_ions=False,
         min_scans=2,
         max_gap_scans=2,
@@ -85,32 +88,21 @@ def test_randomized_isolated_traces_preserve_mass_height_area_and_gaps(seed):
         for rt, mass, values in zip(t, masses, y)
     ]
     found = list(extract_features(scans, config))
-    normalized_masses = masses.astype(np.float32)
-    normalized_intensity = y.astype(np.float32)
-    for i, (mass, values) in enumerate(zip(masses, y)):
-        keep = values > 0
-        # In a multi-ion scan, upstream applies its float32 weighted-centroid
-        # arithmetic even to isolated groups. A whole singleton scan is exempt.
-        signals = original.centroid_signals(
-            np.column_stack((mass[keep], values[keep])).astype(np.float32)
-        )
-        normalized_masses[i, keep] = signals[:, 0]
-        normalized_intensity[i, keep] = signals[:, 1]
     for ion in range(6):
-        expected = oracle_segments(t, normalized_intensity[:, ion], normalized_masses[:, ion], 2, 3.2)
+        expected = oracle_segments(t, y[:, ion], masses[:, ion], 2, 3.2)
         actual = sorted(
             [f for f in found if abs(f.mz - (100 + 10 * ion)) < 0.01],
             key=lambda f: f.rt_start_seconds,
         )
         assert len(actual) == len(expected)
-        for f, (first, last, peak) in zip(actual, expected):
+        for f, (first, last, mz_val, apex_t, height, area, count) in zip(actual, expected):
             assert (f.rt_start_seconds, f.rt_end_seconds, f.scan_count) == (
-                peak.rt_seq[0] * 60,
-                peak.rt_seq[-1] * 60,
-                peak.length,
+                float(t[first]),
+                float(t[last]),
+                count,
             )
-            assert f.peak_height == peak.peak_height
-            assert f.peak_area == peak.peak_area
-            assert f.mz == float(peak.mz)
-            assert f.rt_apex_seconds == peak.rt * 60
+            assert f.peak_height == pytest.approx(height, rel=1e-14)
+            assert f.peak_area == pytest.approx(area, rel=1e-12)
+            assert f.mz == pytest.approx(mz_val, abs=1e-12)
+            assert f.rt_apex_seconds == apex_t
             assert f.rt_start_seconds <= f.rt_apex_seconds <= f.rt_end_seconds

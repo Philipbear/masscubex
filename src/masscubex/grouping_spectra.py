@@ -62,13 +62,13 @@ class GroupingSpectra:
         """Join an anchor's time grid once, then query any partner mass."""
         self.finish()
         if polarity not in self.scans:
-            return lambda mass: np.zeros(len(times))
+            return lambda mass: np.zeros(len(times), dtype=np.float64)
         acquired, starts, stops = self.scans[polarity]
         indices = np.searchsorted(acquired, times)
         valid = indices < len(acquired)
         valid[valid] &= acquired[indices[valid]] == times[valid]
         indices[~valid] = -1
-        return partial(extract_eic, self.points, starts, stops, indices, radius=radius)
+        return partial(extract_eic, self.points, starts, stops, indices, radius=float(radius))
 
     def eic(self, mass, times, polarity, radius):
         return self.prepare_query(times, polarity, radius)(mass)

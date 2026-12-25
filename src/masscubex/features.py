@@ -5,27 +5,35 @@ there is no Python object or Python append call per centroid.
 """
 
 from dataclasses import dataclass, field
-import math
 
 import numpy as np
 from numba import njit
 
 from .config import Config
 from .mass_tolerance import ms1_radius, ms1_region_array
-from .measurements import integrated_area
 from .summary import _span_state, summarize_intervals
 
 
-# Float state per live trace. The compiled kernels use these named columns
-# instead of Python objects for each of the millions of observations.
-LAST_MZ, TOTAL_INTENSITY, LAST_INTENSITY, LAST_OBSERVED_TIME = range(4)
+# Float state per live trace (float64 running intensity-weighted m/z prevents drift).
+WEIGHTED_MZ, TOTAL_INTENSITY, LAST_INTENSITY, LAST_OBSERVED_TIME, MZ_INT_SUM = range(5)
 # Integer state: linked-list endpoints and observation/gap counters.
 HEAD_NODE, TAIL_NODE, NODE_COUNT, OBSERVATION_COUNT, MISSING_SCANS = range(5)
 
 
 @njit(cache=True, inline="always")
 def _append_observation(
-    slot, mz, intensity, rt, threshold, track_layout, nodes, links, free_nodes, available
+    slot,
+    mz,
+    intensity,
+    rt,
+    threshold,
+    scan_index,
+    track_layout,
+    nodes,
+    node_scans,
+    links,
+    free_nodes,
+    available,
 ):
     """Append one observation to a trace, consuming one free pool node."""
     available -= 1
@@ -34,6 +42,7 @@ def _append_observation(
     nodes[node, 1] = intensity
     nodes[node, 2] = rt
     nodes[node, 3] = threshold
+    node_scans[node] = scan_index
     links[node] = -1
     if track_layout[slot, NODE_COUNT] == 0:
         track_layout[slot, HEAD_NODE] = node
@@ -50,6 +59,7 @@ def _advance_tracks(
     intensity,
     threshold,
     rt,
+    scan_index,
     ppm,
     da,
     regions,
@@ -61,6 +71,7 @@ def _advance_tracks(
     track_values,
     track_layout,
     nodes,
+    node_scans,
     links,
     free_tracks,
     available_tracks,
@@ -72,14 +83,12 @@ def _advance_tracks(
     finished_tracks = np.empty(active_count, dtype=np.int64)
     finished_count = 0
     active_count = 0
-    # The initial scan remains in m/z order. Later scans use the previous
-    # scan's stable intensity order, including zero intensity for missing ions.
     for slot in previous_active:
-        if max_seconds > 0 and rt - track_values[slot, LAST_OBSERVED_TIME] > max_seconds:
+        if max_seconds > 0.0 and rt - track_values[slot, LAST_OBSERVED_TIME] > max_seconds:
             finished_tracks[finished_count] = slot
             finished_count += 1
             continue
-        target = np.float32(track_values[slot, LAST_MZ])
+        target = track_values[slot, WEIGHTED_MZ]
         tolerance = ms1_radius(target, da, ppm, regions)
         best = -1
         if mz.size:
@@ -94,39 +103,60 @@ def _advance_tracks(
                 before, after = target - mz[index - 1], mz[index] - target
                 if after < before and after < tolerance:
                     best = index
-                elif before < after and before < tolerance:
+                elif before <= after and before < tolerance:
                     best = index - 1
-                # Upstream leaves an exact midpoint unassigned.
-        # Do not search for a second choice if another trace claimed the nearest.
         if best >= 0 and not used[best]:
             used[best] = True
-            track_values[slot, LAST_MZ] = mz[best]
-            track_values[slot, TOTAL_INTENSITY] += intensity[best]
-            track_values[slot, LAST_INTENSITY] = intensity[best]
+            w = float(intensity[best])
+            m_val = float(mz[best])
+            new_total = track_values[slot, TOTAL_INTENSITY] + w
+            if np.isfinite(new_total) and new_total > 0.0:
+                track_values[slot, WEIGHTED_MZ] += (
+                    m_val - track_values[slot, WEIGHTED_MZ]
+                ) * (w / new_total)
+            elif w > 0.0:
+                track_values[slot, WEIGHTED_MZ] = 0.5 * (
+                    track_values[slot, WEIGHTED_MZ] + m_val
+                )
+            track_values[slot, TOTAL_INTENSITY] = new_total
+            track_values[slot, LAST_INTENSITY] = w
             track_values[slot, LAST_OBSERVED_TIME] = rt
             track_layout[slot, OBSERVATION_COUNT] += 1
             track_layout[slot, MISSING_SCANS] = 0
             available_nodes = _append_observation(
                 slot,
-                mz[best],
-                intensity[best],
+                m_val,
+                w,
                 rt,
-                threshold[best],
+                float(threshold[best]),
+                scan_index,
                 track_layout,
                 nodes,
+                node_scans,
                 links,
                 free_nodes,
                 available_nodes,
             )
         else:
-            track_values[slot, LAST_INTENSITY] = 0
+            track_values[slot, LAST_INTENSITY] = 0.0
             track_layout[slot, MISSING_SCANS] += 1
             if track_layout[slot, MISSING_SCANS] > max_gaps:
                 finished_tracks[finished_count] = slot
                 finished_count += 1
                 continue
             available_nodes = _append_observation(
-                slot, target, 0.0, rt, 0.0, track_layout, nodes, links, free_nodes, available_nodes
+                slot,
+                target,
+                0.0,
+                rt,
+                0.0,
+                -1,
+                track_layout,
+                nodes,
+                node_scans,
+                links,
+                free_nodes,
+                available_nodes,
             )
         active[active_count] = slot
         active_count += 1
@@ -137,29 +167,33 @@ def _advance_tracks(
         slot = free_tracks[available_tracks]
         track_layout[slot, :] = 0
         track_layout[slot, OBSERVATION_COUNT] = 1
-        track_values[slot, LAST_MZ] = mz[j]
-        track_values[slot, TOTAL_INTENSITY] = intensity[j]
-        track_values[slot, LAST_INTENSITY] = intensity[j]
+        w = float(intensity[j])
+        m_val = float(mz[j])
+        track_values[slot, WEIGHTED_MZ] = m_val
+        track_values[slot, TOTAL_INTENSITY] = w
+        track_values[slot, LAST_INTENSITY] = w
         track_values[slot, LAST_OBSERVED_TIME] = rt
+        track_values[slot, MZ_INT_SUM] = m_val * w
         available_nodes = _append_observation(
             slot,
-            mz[j],
-            intensity[j],
+            m_val,
+            w,
             rt,
-            threshold[j],
+            float(threshold[j]),
+            scan_index,
             track_layout,
             nodes,
+            node_scans,
             links,
             free_nodes,
             available_nodes,
         )
         active[active_count] = slot
         active_count += 1
-    if not first_scan:
+    if not first_scan and active_count > 1:
         ids = active[:active_count].copy()
         order = np.argsort(-track_values[ids, LAST_INTENSITY], kind="mergesort")
         active[:active_count] = ids[order]
-    # Original removes expired traces from the active list in reverse order.
     return active_count, available_tracks, available_nodes, finished_tracks[:finished_count][::-1]
 
 
@@ -169,25 +203,29 @@ def _take_trace(
     minimum,
     track_layout,
     nodes,
+    node_scans,
     links,
     free_tracks,
     available_tracks,
     free_nodes,
     available_nodes,
 ):
-    """Copy one qualified trace, then release its nodes and track slot."""
+    """Copy one qualified trace and its scan indices, then release pool storage."""
     keep = track_layout[slot, OBSERVATION_COUNT] >= minimum
-    trace = np.empty((track_layout[slot, NODE_COUNT] if keep else 0, 4))
+    n_nodes = track_layout[slot, NODE_COUNT]
+    trace = np.empty((n_nodes if keep else 0, 4), dtype=np.float64)
+    scans = np.empty(n_nodes if keep else 0, dtype=np.int64)
     node = track_layout[slot, HEAD_NODE]
-    for j in range(track_layout[slot, NODE_COUNT]):
+    for j in range(n_nodes):
         if keep:
             for column in range(4):
                 trace[j, column] = nodes[node, column]
+            scans[j] = node_scans[node]
         free_nodes[available_nodes] = node
         available_nodes += 1
         node = links[node]
     free_tracks[available_tracks] = slot
-    return trace, available_tracks + 1, available_nodes
+    return trace, scans, available_tracks + 1, available_nodes
 
 
 @njit(cache=True, nogil=True)
@@ -196,6 +234,7 @@ def _drain_tracks(
     minimum,
     track_layout,
     nodes,
+    node_scans,
     links,
     free_tracks,
     available_tracks,
@@ -204,12 +243,14 @@ def _drain_tracks(
 ):
     """Materialize qualified completed traces and recycle their pool storage."""
     traces = []
+    scan_lists = []
     for slot in finished_tracks:
-        trace, available_tracks, available_nodes = _take_trace(
+        trace, scans, available_tracks, available_nodes = _take_trace(
             slot,
             minimum,
             track_layout,
             nodes,
+            node_scans,
             links,
             free_tracks,
             available_tracks,
@@ -218,7 +259,8 @@ def _drain_tracks(
         )
         if len(trace):
             traces.append(trace)
-    return traces, available_tracks, available_nodes
+            scan_lists.append(scans)
+    return traces, scan_lists, available_tracks, available_nodes
 
 
 class TraceTracker:
@@ -227,9 +269,10 @@ class TraceTracker:
     def __init__(self, config: Config, capacity=1024, node_capacity=8192):
         self.config = config
         self.mass_regions = ms1_region_array(config)
-        self.track_values = np.zeros((capacity, 4))
+        self.track_values = np.zeros((capacity, 5), dtype=np.float64)
         self.track_layout = np.zeros((capacity, 5), dtype=np.int64)
-        self.nodes = np.empty((node_capacity, 4))
+        self.nodes = np.empty((node_capacity, 4), dtype=np.float64)
+        self.node_scans = np.empty(node_capacity, dtype=np.int64)
         self.links = np.empty(node_capacity, dtype=np.int64)
         self.free_tracks = np.arange(capacity, dtype=np.int64)
         self.free_nodes = np.arange(node_capacity, dtype=np.int64)
@@ -243,7 +286,7 @@ class TraceTracker:
         if self.available_tracks < peaks:
             old = len(self.track_values)
             size = max(old * 2, old + peaks - self.available_tracks)
-            self.track_values = np.vstack((self.track_values, np.zeros((size - old, 4))))
+            self.track_values = np.vstack((self.track_values, np.zeros((size - old, 5))))
             self.track_layout = np.vstack(
                 (self.track_layout, np.zeros((size - old, 5), dtype=np.int64))
             )
@@ -260,6 +303,7 @@ class TraceTracker:
             old = len(self.nodes)
             size = max(old * 2, old + needed - self.available_nodes)
             self.nodes = np.vstack((self.nodes, np.empty((size - old, 4))))
+            self.node_scans = np.concatenate((self.node_scans, np.empty(size - old, dtype=np.int64)))
             self.links = np.concatenate((self.links, np.empty(size - old, dtype=np.int64)))
             free = np.empty(size, dtype=np.int64)
             free[: self.available_nodes] = self.free_nodes[: self.available_nodes]
@@ -268,20 +312,21 @@ class TraceTracker:
             self.available_nodes += size - old
 
     def _finish(self, finished_tracks):
-        traces, self.available_tracks, self.available_nodes = _drain_tracks(
+        traces, scan_lists, self.available_tracks, self.available_nodes = _drain_tracks(
             finished_tracks,
             self.config.min_scans,
             self.track_layout,
             self.nodes,
+            self.node_scans,
             self.links,
             self.free_tracks,
             self.available_tracks,
             self.free_nodes,
             self.available_nodes,
         )
-        return traces
+        return traces, scan_lists
 
-    def _advance(self, mz, intensity, threshold, rt):
+    def _advance(self, mz, intensity, threshold, rt, scan_index=-1):
         if rt <= self.last_rt:
             raise ValueError(
                 "MS1 retention times must increase strictly within each polarity; "
@@ -289,6 +334,9 @@ class TraceTracker:
             )
         first_scan = not np.isfinite(self.last_rt)
         self.last_rt = rt
+        mz = np.ascontiguousarray(mz, dtype=np.float64)
+        intensity = np.ascontiguousarray(intensity, dtype=np.float64)
+        threshold = np.ascontiguousarray(threshold, dtype=np.float64)
         self._ensure(len(mz))
         self.active_count, self.available_tracks, self.available_nodes, finished_tracks = (
             _advance_tracks(
@@ -296,6 +344,7 @@ class TraceTracker:
                 intensity,
                 threshold,
                 float(rt),
+                int(scan_index),
                 float(self.config.mz_tolerance_ppm),
                 float(self.config.mz_tolerance_da),
                 self.mass_regions,
@@ -307,6 +356,7 @@ class TraceTracker:
                 self.track_values,
                 self.track_layout,
                 self.nodes,
+                self.node_scans,
                 self.links,
                 self.free_tracks,
                 self.available_tracks,
@@ -318,22 +368,27 @@ class TraceTracker:
         self.peak_live_nodes = max(self.peak_live_nodes, len(self.nodes) - self.available_nodes)
         return finished_tracks
 
-    def add(self, mz, intensity, threshold, rt):
+    def add(self, mz, intensity, threshold, rt, scan_index=-1):
         """Return raw completed traces, used by the calibration pilot."""
-        return self._finish(self._advance(mz, intensity, threshold, rt))
+        traces, _ = self._finish(self._advance(mz, intensity, threshold, rt, scan_index))
+        return traces
 
     def flush(self):
         finished_tracks = self.active[: self.active_count].copy()
         self.active_count = 0
-        return self._finish(finished_tracks)
+        traces, _ = self._finish(finished_tracks)
+        return traces
 
     def _finish_features(self, finished_tracks, polarity):
-        for trace in self._finish(finished_tracks):
-            yield from summarize_trace(trace, self.config, polarity)
+        traces, scan_lists = self._finish(finished_tracks)
+        for trace, scan_indices in zip(traces, scan_lists):
+            yield from summarize_trace(trace, self.config, polarity, scan_indices=scan_indices)
 
-    def add_features(self, mz, intensity, threshold, rt, polarity="unknown"):
+    def add_features(self, mz, intensity, threshold, rt, polarity="unknown", scan_index=-1):
         """Return features from the completed traces in this scan."""
-        return self._finish_features(self._advance(mz, intensity, threshold, rt), polarity)
+        return self._finish_features(
+            self._advance(mz, intensity, threshold, rt, scan_index), polarity
+        )
 
     def flush_features(self, polarity="unknown"):
         """Finish the remaining traces at EOF without a per-trace Python loop."""
@@ -350,12 +405,13 @@ class Feature:
     rt_end_seconds: float
     peak_height: float | None
     peak_area: float | None
-    scan_count: int = field(metadata={"tsv": False})
+    scan_count: int
     apex_noise_threshold: float | None
     apex_threshold_ratio: float | None = field(metadata={"tsv": False})
     polarity: str
-    # Retain the Python API's convenience values without repeating them in
-    # every output row. Quantification settings live in the file sidecar.
+    fwhm_seconds: float | None = None
+    noise_score: float | None = None
+    apex_scan_index: int | None = None
     intensity: float | None = field(default=0.0, metadata={"tsv": False})
     quant_method: str = field(default="peak_height", metadata={"tsv": False})
     ms2_count: int = field(default=0, metadata={"tsv": False})
@@ -364,13 +420,17 @@ class Feature:
     ms2_spectrum_indices: tuple = field(default=(), metadata={"tsv": False})
     best_ms2_scan_number: int | None = None
     best_ms2_native_id: str | None = field(default=None, metadata={"tsv": False})
-    best_ms2_spectrum_index: int | None = field(default=None, metadata={"tsv": False})
+    best_ms2_spectrum_index: int | None = None
+    best_ms2_precursor_mz: float | None = None
+    best_ms2_isolation_width: float | None = None
+    best_ms2_peak_count: int | None = None
     best_ms2_selection_method: str | None = field(default=None, metadata={"tsv": False})
     best_ms2_score: float | None = field(default=None, metadata={"tsv": False})
-    best_ms2_fragment_intensity: float | None = field(default=None, metadata={"tsv": False})
+    best_ms2_fragment_intensity: float | None = None
     best_ms2_precursor_intensity: float | None = field(default=None, metadata={"tsv": False})
     best_ms2_precursor_intensity_source: str | None = field(default=None, metadata={"tsv": False})
     adduct: str | None = None
+    charge: int | None = None
     group_id: int | None = None
     is_isotope: bool | None = field(default=None, metadata={"tsv": False})
     isotope_state: str | None = None
@@ -380,7 +440,7 @@ class Feature:
     ms1_quant_status: str = "detected"
     seed_precursor_mz: float | None = field(default=None, metadata={"tsv": False})
     seed_rt_seconds: float | None = field(default=None, metadata={"tsv": False})
-    gapfill_status: str | None = field(default=None, metadata={"tsv": False})
+    gapfill_status: str | None = None
     gapfill_mz_radius_da: float | None = field(default=None, metadata={"tsv": False})
     gaussian_similarity: float | None = None
     segmentation_status: str = field(default="not_applicable", metadata={"tsv": False})
@@ -390,155 +450,16 @@ class Feature:
     _peak_edges: tuple | None = field(default=None, repr=False, metadata={"tsv": False})
 
 
-def summarize_trace(trace, config: Config, polarity="unknown"):
-    """Use pinned MassCube splitting/finalization, including short traces.
-
-    The adapter converts internal seconds to upstream minutes and attaches
-    provenance. Scientific function bodies live unchanged in upstream.py.
-    """
-    trace = np.asarray(trace)
+def summarize_trace(trace, config: Config, polarity="unknown", *, scan_indices=None):
+    """Segment and summarize one ion trace into chromatographic features."""
+    trace = np.asarray(trace, dtype=np.float64)
     if not len(trace):
         return
     first, stop, observed, _ = _span_state(trace[:, 1], 0, len(trace))
     if observed < config.min_scans:
         return
-    if stop - first < 5:
-        feature = _short_trace_feature(trace, first, stop, config, polarity)
-        if feature is not None:
-            if feature.scan_count >= config.min_scans:
-                yield feature
-            return
-    yield from summarize_intervals(trace, config, polarity, Feature, segmentation_status)
-    return
-
-
-def _summarize_trace_reference(trace, config, polarity="unknown"):
-    """Previous adapter retained as an independent optimization check."""
-    from .upstream_adapter import ExtractionFeature, segmenter
-
-    original = ExtractionFeature()
-    original.signals = trace[:, :2]
-    original.rt_seq = (trace[:, 2] / 60.0).tolist()
-    original.scan_idx_seq = list(range(len(trace)))
-    # Most traces are short or remain unsplit. Calculate their exported
-    # measurements once, and reuse them when segmentation returns the same
-    # unchanged object. Top-average/asymmetry are neither used nor exported.
-    original.finalize(ta=False, a_score=False)
-    parent_mass = float(original.mz)
-    segments = [original]
-    if config.segment:
-        split = segmenter(config.smoothing_sigma, config.peak_prominence, config.peak_distance)
-        terminal = set()
-        for _ in range(config.segmentation_passes):
-            next_segments = []
-            for peak in segments:
-                if peak in terminal:
-                    next_segments.append(peak)
-                    continue
-                parts = split(
-                    peak,
-                    noise_tol=config.peak_noise_score_limit if config.peak_shape_guard else np.inf,
-                )
-                # The pinned splitter returns [peak] without mutating peak
-                # when no split is possible. Repeating it cannot change the
-                # result; newly created children still receive all passes.
-                if len(parts) == 1 and parts[0] is peak:
-                    terminal.add(peak)
-                next_segments.extend(parts)
-            segments = next_segments
-            if all(peak in terminal for peak in segments):
-                break
-    for peak in segments:
-        if peak is not original:
-            peak.finalize(ta=False, a_score=False)
-        if peak.length < config.min_scans:
-            continue
-        indices = np.asarray(peak.scan_idx_seq)
-        apex_index = peak.scan_idx
-        threshold = float(trace[apex_index, 3])
-        height, area = float(peak.peak_height), float(peak.peak_area)
-        yield Feature(
-            mz=float(peak.mz),
-            rt_apex_seconds=float(peak.rt * 60.0),
-            rt_start_seconds=float(peak.rt_seq[0] * 60.0),
-            rt_end_seconds=float(peak.rt_seq[-1] * 60.0),
-            peak_height=height,
-            peak_area=area,
-            scan_count=int(peak.length),
-            apex_noise_threshold=threshold,
-            apex_threshold_ratio=height / threshold if threshold > 0 else None,
-            polarity=polarity,
-            intensity=height if config.quant_method == "peak_height" else area,
-            quant_method=config.quant_method,
-            gaussian_similarity=float(peak.gaussian_similarity),
-            segmentation_status=segmentation_status(
-                config.segment,
-                peak.is_segmented,
-                config.peak_shape_guard and peak.noise_score > config.peak_noise_score_limit,
-            ),
-            trace=np.column_stack((peak.signals[:, 1], trace[indices, 2]))
-            if config.group_ions
-            else None,
-            _parent_mz=parent_mass,
-        )
-
-
-def _short_trace_feature(trace, first, stop, config, polarity):
-    """Specialize upstream's length guards, keeping its measurement arithmetic.
-
-    This is about the complete trimmed span, including interior missing-scan
-    zeros, not merely the count of positive observations. With fewer than five
-    samples both diagnostic scores are exactly zero and splitting always returns
-    the same trace. No temporary upstream Feature/peak-shape array is needed.
-    """
-    if stop - first == 1:
-        mass = float(np.float32(trace[first, 0]))
-        intensity = np.float32(trace[first, 1])
-        if not math.isfinite(mass) or not math.isfinite(float(intensity)) or intensity == 0:
-            return None
-        apex, count = 0, int(intensity > 0)
-        height, area = float(int(intensity)), 0.0
-        points = np.array([[intensity, trace[first, 2]]]) if config.group_ions else None
-    else:
-        signals = np.array(trace[first:stop, :2], dtype=np.float32)
-        # Unusual direct callers can supply values that underflow or become
-        # invalid on conversion. Leave those cases to the general upstream path,
-        # including its existing error behavior.
-        if not np.isfinite(signals).all() or not np.all(signals[[0, -1], 1] != 0):
-            return None
-        apex = int(np.argmax(signals[:, 1]))
-        mass = float(signals[apex, 0])
-        height = float(int(signals[apex, 1]))
-        count = int(np.sum(signals[:, 1] > 0))
-        points = (
-            np.column_stack((signals[:, 1], trace[first:stop, 2])) if config.group_ions else None
-        )
-    # NumPy float32 callers can get different precision on scalar division.
-    # Retain upstream's array division before
-    # converting to Python floats, even for a singleton.
-    minutes = (trace[first:stop, 2] / 60.0).tolist()
-    # Keep NumPy's float32 y addition and float64 time arithmetic, including
-    # upstream's Python integer conversion; do not reassociate this expression.
-    if stop - first > 1:
-        area = integrated_area(minutes, signals[:, 1])
-    threshold = float(trace[first + apex, 3])
-    return Feature(
-        mz=mass,
-        rt_apex_seconds=float(minutes[apex] * 60.0),
-        rt_start_seconds=float(minutes[0] * 60.0),
-        rt_end_seconds=float(minutes[-1] * 60.0),
-        peak_height=height,
-        peak_area=area,
-        scan_count=count,
-        apex_noise_threshold=threshold,
-        apex_threshold_ratio=height / threshold if threshold > 0 else None,
-        polarity=polarity,
-        intensity=height if config.quant_method == "peak_height" else area,
-        quant_method=config.quant_method,
-        gaussian_similarity=0.0,
-        segmentation_status="unsplit" if config.segment else "disabled",
-        trace=points,
-        _parent_mz=mass,
+    yield from summarize_intervals(
+        trace, config, polarity, Feature, segmentation_status, scan_indices=scan_indices
     )
 
 
@@ -550,59 +471,60 @@ def segmentation_status(enabled, split, guarded):
 
 
 def warmup():
-    """Compile/load the small fixed kernel set once per long-lived worker."""
+    """Compile/load the fixed numerical kernel set once per long-lived worker."""
     from .noise import estimate_noise
+    from .noise_regions import profile_baseline_bins, regional_thresholds
     from .centroid import centroid_profile
     from .grouping import warmup_matching, trace_correlation
     from .grouping_spectra import extract_eic
     from .gapfill import eic_intensities
-    from .noise_regions import regional_thresholds
     from .calibration import measure_representative
     from .gapfill_refinement import _eic
-    from .summary import _span_state, maxima
+    from .summary import _has_continuity_core, _span_state, maxima
     from .tuning import competing_peaks
     from .peak_shapes import gaussian_similarity as pilot_gaussian_similarity
+    from .upstream_adapter import merge_centroids
+    from .readers import _decode_numpress_linear, _decode_numpress_pic
 
     config = Config(min_scans=2)
-    mz = np.array([100.0, 200.0])
-    intensity = np.array([10.0, 20.0])
+    mz = np.array([100.0, 200.0], dtype=np.float64)
+    intensity = np.array([10.0, 20.0], dtype=np.float64)
     threshold = estimate_noise(mz, intensity, config)[2]
+    estimate_noise(mz, intensity, Config(noise_estimator="low_tail"))
+    profile_baseline_bins(mz, intensity, 100.0)
+    merge_centroids(mz, intensity, threshold, 0.002)
     tracker = TraceTracker(config)
-    tracker.add(mz, intensity, threshold, 0.0)
-    tracker.add(mz, intensity, threshold, 1.0)
+    tracker.add(mz, intensity, threshold, 0.0, 0)
+    tracker.add(mz, intensity, threshold, 1.0, 1)
     tracker.flush()
-    tracker.add_features(mz, intensity, threshold, 2.0)
-    tracker.add_features(mz, intensity, threshold, 3.0)
-    list(tracker.flush_features())
+    tracker.add_features(mz, intensity, threshold, 2.0, "positive", 2)
+    tracker.add_features(mz, intensity, threshold, 3.0, "positive", 3)
+    list(tracker.flush_features("positive"))
     centroid_profile(mz, intensity, np.zeros(2), threshold, 3, 4.0)
-    centroid_profile(
-        mz.astype(np.float32), intensity.astype(np.float32), np.zeros(2), threshold, 3, 4.0
-    )
-    # Production centroids are float32 column views; calibration uses float64
-    # arrays. Expire two traces to also prime the reversed finished-ID view.
-    signals = np.column_stack((mz, intensity)).astype(np.float32)
-    production = TraceTracker(Config(max_gap_scans=0))
-    production.add(signals[:, 0], signals[:, 1], threshold, 0.0)
-    production.add(signals[:0, 0], signals[:0, 1], threshold[:0], 1.0)
-    trace = np.column_stack((intensity, np.arange(2, dtype=float)))
+    # Prime read-only float64 array views as well (memmap / Replay cache).
+    ro_mz = mz.copy()
+    ro_int = intensity.copy()
+    ro_mz.flags.writeable = False
+    ro_int.flags.writeable = False
+    estimate_noise(ro_mz, ro_int, config)
+    centroid_profile(ro_mz, ro_int, np.zeros(2), threshold, 3, 4.0)
+    trace = np.column_stack((intensity, np.arange(2, dtype=np.float64)))
     trace_correlation(trace, trace)
     pilot_gaussian_similarity(trace[:, 1], intensity)
     warmup_matching()
-    shape = np.column_stack((np.arange(7), [1, 2, 4, 8, 4, 2, 1])).astype(np.float32)
+    shape = np.column_stack((np.arange(7), [1, 2, 4, 8, 4, 2, 1])).astype(np.float64)
     _span_state(shape[:, 1], 0, len(shape))
-    _span_state(np.ones(1), 0, 1)
+    _has_continuity_core(shape[:, 1], 3)
     maxima(shape[:, 1], config)
     points = np.column_stack((mz, intensity))
     points.flags.writeable = False  # Grouping reads a read-only memory map.
     extract_eic(points, np.array([0]), np.array([2]), np.array([0]), 100.0, 0.005)
-    compact_points = points.astype(np.float32)
-    compact_points.flags.writeable = False
-    extract_eic(
-        compact_points, np.array([0]), np.array([2]), np.array([0]), np.float32(100.0), 0.005
-    )
     eic_intensities(mz, intensity, mz, np.full(len(mz), 0.01))
+    eic_intensities(ro_mz, ro_int, mz, np.full(len(mz), 0.01))
     regional_thresholds(mz, intensity, mz, config)
     list(summarize_trace(np.column_stack((mz, intensity, mz, threshold)), config))
     measure_representative(np.zeros((2, 4)), 0.05, 100.0, 0.8)
     competing_peaks(mz, intensity, np.arange(2, dtype=np.int64), 50.0, 0.025)
     _eic(mz, intensity, np.array([0, 2], dtype=np.int64), 100.0, 0.01)
+    _decode_numpress_pic(np.empty(0, dtype=np.uint8))
+    _decode_numpress_linear(np.zeros(8, dtype=np.uint8))

@@ -74,13 +74,13 @@ def test_sparse_spectra_empty_and_floor():
     [
         {"noise_window_da": 0},
         {"noise_sigma": np.nan},
-        {"noise_sigma": 2},
-        {"noise_sigma": 4},
+        {"noise_sigma": 0},
+        {"noise_sigma": -1},
         {"noise_iterations": 1.5},
         {"min_scans": True},
         {"min_scans": 0},
-        {"smoothing_seconds": 0.3},
-        {"peak_distance_seconds": 3},
+        {"smoothing_seconds": -0.3},
+        {"peak_distance_seconds": -3},
         {"mz_tolerance_da": 0, "mz_tolerance_ppm": 0},
         {"segment": "yes"},
         {"peak_prominence": 2},
@@ -166,7 +166,12 @@ def test_low_tail_agrees_with_independent_sorted_window_reference(fraction, wind
     intensity = np.round(rng.lognormal(4, 2, len(mz)))  # Ties and zero values.
     intensity[::9] = 0
     cfg = Config(
-        noise_fraction=fraction, noise_window_da=window, noise_layout=layout, min_intensity=3.0
+        noise_estimator="low_tail",
+        noise_sigma=3.0,
+        noise_fraction=fraction,
+        noise_window_da=window,
+        noise_layout=layout,
+        min_intensity=3.0,
     )
     expected = brute_force_low_tail(mz, intensity, cfg)
     actual = estimate_noise(mz, intensity, cfg)
@@ -176,7 +181,9 @@ def test_low_tail_agrees_with_independent_sorted_window_reference(fraction, wind
 def test_low_tail_minimum_expands_10_percent_to_five_and_excludes_candidate():
     mz = np.linspace(100, 110, 41)
     intensity = np.arange(1, 42, dtype=float)
-    mean, std, cutoff = estimate_noise(mz, intensity, Config(noise_layout="sliding"))
+    mean, std, cutoff = estimate_noise(
+        mz, intensity, Config(noise_estimator="low_tail", noise_sigma=3.0, noise_layout="sliding")
+    )
     # Forty neighbors -> ceil(10% * 40) = 4, expanded to 5.
     # Candidate 1 is excluded, so its five background points are 2,...,6.
     assert mean[0] == np.mean(np.arange(2, 7))
@@ -188,7 +195,7 @@ def test_low_tail_minimum_expands_10_percent_to_five_and_excludes_candidate():
 def test_low_tail_uses_ceiling_when_fraction_exceeds_minimum():
     mz = np.linspace(100, 110, 52)
     intensity = np.arange(1, 53, dtype=float)
-    mean, std, _ = estimate_noise(mz, intensity)
+    mean, std, _ = estimate_noise(mz, intensity, Config(noise_estimator="low_tail", noise_sigma=3.0))
     # ceil(51 * .10) = 6, not floor(...)=5 / the minimum of 5.
     assert mean[-1] == 3.5
     assert std[-1] == np.std(np.arange(1, 7))
@@ -198,8 +205,9 @@ def test_profile_zero_padding_is_not_a_background_reference():
     mz = np.linspace(100, 110, 101)
     intensity = np.zeros(101)
     intensity[::10] = np.arange(1, 12)
-    actual = estimate_noise(mz, intensity)
-    expected = brute_force_low_tail(mz, intensity, Config())
+    cfg = Config(noise_estimator="low_tail", noise_sigma=3.0)
+    actual = estimate_noise(mz, intensity, cfg)
+    expected = brute_force_low_tail(mz, intensity, cfg)
     np.testing.assert_allclose(actual, expected)
     assert np.all(actual[0] > 0)
     assert actual[0][1] == 3.0  # A zero sample excludes no positive neighbor.
@@ -208,7 +216,9 @@ def test_profile_zero_padding_is_not_a_background_reference():
 def test_exact_minimum_and_inclusive_physical_window_boundary():
     mz = np.array([100, 110, 120, 125, 140, 150], dtype=float)
     intensity = np.arange(1, 7, dtype=float)
-    cfg = Config(noise_layout="sliding", noise_window_da=50)
+    cfg = Config(
+        noise_estimator="low_tail", noise_sigma=3.0, noise_layout="sliding", noise_window_da=50
+    )
     result = estimate_noise(mz, intensity, cfg)
     expected = brute_force_low_tail(mz, intensity, cfg)
     np.testing.assert_allclose(result, expected)
@@ -222,8 +232,9 @@ def test_high_baseline_in_later_region_does_not_erase_small_standard_deviation()
     rng = np.random.default_rng(44)
     mz = np.r_[np.linspace(100, 105, 100), np.linspace(200, 205, 100)]
     intensity = np.r_[np.ones(100), 1e10 + rng.uniform(-5, 5, 100)]
-    actual = estimate_noise(mz, intensity)
-    expected = brute_force_low_tail(mz, intensity, Config())
+    cfg = Config(noise_estimator="low_tail", noise_sigma=3.0)
+    actual = estimate_noise(mz, intensity, cfg)
+    expected = brute_force_low_tail(mz, intensity, cfg)
     np.testing.assert_allclose(actual[0], expected[0], rtol=1e-15)
     np.testing.assert_allclose(actual[1], expected[1], atol=2e-6)
     np.testing.assert_allclose(actual[2], expected[2], rtol=1e-15)
@@ -234,19 +245,23 @@ def test_low_tail_does_not_depend_on_legacy_clipping_controls():
     mz = np.linspace(100, 150, 201)
     intensity = rng.lognormal(3, 1, len(mz))
     np.testing.assert_array_equal(
-        estimate_noise(mz, intensity),
-        estimate_noise(mz, intensity, Config(noise_clip_sigma=10, noise_iterations=0)),
+        estimate_noise(mz, intensity, Config(noise_estimator="low_tail")),
+        estimate_noise(
+            mz, intensity, Config(noise_estimator="low_tail", noise_clip_sigma=10, noise_iterations=0)
+        ),
     )
 
 
-def test_low_tail_sigma_is_not_a_full_distribution_noise_significance_test():
-    # This known limitation is intentional: truncation narrows the estimated
-    # sigma and cannot reject most uniformly distributed electronic background.
+def test_robust_rejects_dense_uniform_background_where_low_tail_leaks():
     rng = np.random.default_rng(76)
     mz = np.linspace(100, 125, 1001)
     intensity = rng.uniform(8, 12, len(mz))
-    cutoff = estimate_noise(mz, intensity)[2]
-    assert np.count_nonzero(intensity > cutoff) > 0.8 * len(mz)
+    low_tail_cutoff = estimate_noise(
+        mz, intensity, Config(noise_estimator="low_tail", noise_sigma=3.0)
+    )[2]
+    assert np.count_nonzero(intensity > low_tail_cutoff) > 0.8 * len(mz)
+    robust_cutoff = estimate_noise(mz, intensity, Config())[2]
+    assert np.count_nonzero(intensity > robust_cutoff) == 0
 
 
 @pytest.mark.parametrize("fraction", [0.1, 0.5, 1.0])
@@ -259,7 +274,13 @@ def test_lazy_noise_moments_follow_repeated_empty_and_refilled_rank_subtrees(fra
         [rng.integers(1, 100, 64) * scale for scale in (1.0, 1e8, 1.0, 1e8, 1.0, 1e8)]
     )
     intensity[::7] = 0
-    config = Config(noise_fraction=fraction, noise_window_da=8.0, noise_layout="sliding")
+    config = Config(
+        noise_estimator="low_tail",
+        noise_sigma=3.0,
+        noise_fraction=fraction,
+        noise_window_da=8.0,
+        noise_layout="sliding",
+    )
     actual = estimate_noise(mz, intensity, config)
     expected = brute_force_low_tail(mz, intensity, config)
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)

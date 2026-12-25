@@ -88,7 +88,7 @@ def test_compiled_candidate_filter_preserves_boundary_snapshot_and_priority(snap
 
 @pytest.mark.parametrize("target_type", [float, np.float32, np.float64])
 @pytest.mark.parametrize("tolerance_type", [float, np.float32, np.float64])
-def test_compiled_mass_query_matches_numpy_scalar_promotion(target_type, tolerance_type):
+def test_compiled_mass_query_matches_float64_bounds(target_type, tolerance_type):
     for center, width in [
         (1e-35, 1e-38),
         (0.1, 0.01),
@@ -96,37 +96,26 @@ def test_compiled_mass_query_matches_numpy_scalar_promotion(target_type, toleran
         (500.0, 0.0005),
         (10000.0, 0.1),
         (1e30, 1e25),
-        (1e38, 1e37),
-        (1e39, 1e39),
     ]:
-        with np.errstate(over="ignore"):
-            target, tolerance = target_type(center), tolerance_type(width)
-            bounds = np.array([center - width, center, center + width], dtype=np.float32)
-        if not np.isfinite(target) or not np.isfinite(tolerance):
-            # These values retain the NumPy fallback, not the compiled query.
-            continue
+        target, tolerance = float(target_type(center)), float(tolerance_type(width))
+        bounds = np.array([target - tolerance, target, target + tolerance], dtype=np.float64)
         masses = np.unique(
             np.r_[
                 bounds,
-                np.nextafter(bounds, -np.inf, dtype=np.float32),
-                np.nextafter(bounds, np.inf, dtype=np.float32),
-                np.float32(0),
+                np.nextafter(bounds, -np.inf),
+                np.nextafter(bounds, np.inf),
+                0.0,
             ]
         )
         masses = masses[np.isfinite(masses)]
         sorted_ids = np.arange(len(masses), dtype=np.int64)
         sorted_masses = masses.astype(np.float64)
-        padding = 2 * np.finfo(np.float32).eps * abs(target)
-        lower, upper = target - tolerance - padding, target + tolerance + padding
+        lower, upper = target - tolerance, target + tolerance
         first, stop = sorted_masses.searchsorted(lower), sorted_masses.searchsorted(upper, "right")
         candidates = sorted_ids[first:stop]
-        with np.errstate(over="ignore", invalid="ignore"):
-            expected = candidates[np.abs(masses[candidates] - target) < tolerance]
-        # Use reverse priority to also check sorting after mass filtering.
+        expected = candidates[np.abs(masses[candidates] - target) < tolerance]
         priority = np.arange(len(masses), dtype=np.int64)[::-1].copy()
         expected = expected[np.argsort(priority[expected])]
-        subtract_dtype = np.result_type(masses, target)
-        compare_dtype = np.result_type(np.empty(0, dtype=subtract_dtype), tolerance)
         actual = _matching_candidates(
             sorted_masses,
             sorted_ids,
@@ -135,8 +124,6 @@ def test_compiled_mass_query_matches_numpy_scalar_promotion(target_type, toleran
             float(upper),
             float(target),
             float(tolerance),
-            subtract_dtype == np.float32,
-            compare_dtype == np.float32,
             np.full(len(masses), -1, dtype=np.int64),
             1,
             True,
@@ -150,32 +137,20 @@ def test_compiled_mass_query_matches_numpy_scalar_promotion(target_type, toleran
         np.testing.assert_array_equal(actual, expected)
 
 
-@pytest.mark.parametrize(
-    "subtract_float32,compare_float32", [(True, True), (True, False), (False, False)]
-)
-def test_mass_query_reproduces_each_supported_promotion_combination(
-    subtract_float32, compare_float32
-):
-    # Exercise strong float64 promotion even on NumPy 1.x, where scalar values
-    # in this range ordinarily permit the float32 array operation.
+def test_mass_query_float64_high_precision_boundaries():
     target = 100.123456789
     tolerance = 0.0100000000001
-    masses = np.linspace(100.1134, 100.1335, 2001).astype(np.float32)
-    dtype = np.float32 if subtract_float32 else np.float64
-    distances = np.abs(masses.astype(dtype) - dtype(target))
-    comparison_dtype = np.float32 if compare_float32 else np.float64
-    expected = np.flatnonzero(distances.astype(comparison_dtype) < comparison_dtype(tolerance))
+    masses = np.linspace(100.1134, 100.1335, 2001).astype(np.float64)
+    expected = np.flatnonzero(np.abs(masses - target) < tolerance)
     ids = np.arange(len(masses), dtype=np.int64)
     actual = _matching_candidates(
-        masses.astype(np.float64),
+        masses,
         ids,
         masses,
         100.0,
         101.0,
         target,
         tolerance,
-        subtract_float32,
-        compare_float32,
         np.full(len(masses), -1, dtype=np.int64),
         1,
         True,

@@ -1,82 +1,73 @@
-"""Adapters around pinned MassCube scientific functions; no shared mutation."""
+"""MS1/MS2 float64 preprocessing, profile centroiding and bounded centroid merging."""
 
-from functools import lru_cache
 from dataclasses import replace
-from types import FunctionType
 
 import numpy as np
+from numba import njit
 
-from . import upstream
 from .centroid import centroid_profile
-from .formats import open_xml
 from .noise import estimate_noise
-
-
-class ExtractionFeature(upstream.Feature):
-    """Upstream feature with a cheap clone for its immediate subset operation.
-
-    This private extraction state has no MS2 records or annotations attached.
-    The pinned splitter deep-copies a parent and immediately calls ``subset``:
-    that replaces both sequence lists and the MS2 list, then ``finalize`` copies
-    the signal array and rebuilds peak_shape before modifying the child. Until
-    then these buffers are only read. Copying the attributes is therefore enough;
-    recursively copying the entire parent once per child is redundant.
-
-    Do not use this class for general mutable upstream feature state. Its copy
-    contract is specific to the pinned segmentation/subset/finalize functions.
-    """
-
-    def __deepcopy__(self, memo):
-        child = type(self).__new__(type(self))
-        child.__dict__ = self.__dict__.copy()
-        memo[id(self)] = child
-        return child
+from .noise_regions import profile_baseline_bins
 
 
 def resolve_ms2_filter(source, config):
-    """Match upstream's first-300-lines Orbitrap keyword/default selection."""
+    """Resolve instrument-agnostic MS2 minimum intensity (no vendor-header heuristic)."""
     if config.ms2_min_intensity is not None:
         return config
-    with open_xml(source) as stream:
-        text = (
-            b"".join(stream.readline() for _ in range(300)).decode("utf-8", errors="ignore").lower()
-        )
-    return replace(config, ms2_min_intensity=10000.0 if "orbitrap" in text else 500.0)
+    return replace(config, ms2_min_intensity=0.0)
 
 
-@lru_cache(maxsize=128)
-def segmenter(sigma, prominence, distance):
-    """Bind explicit parameter overrides without changing upstream function bodies."""
-    if (sigma, prominence, distance) == (0.6, 0.03, 3):
-        return upstream.segment_feature
-
-    def maxima(values):
-        return upstream.gaussian_filter_and_prominence_method(values, sigma, prominence, distance)
-
-    return FunctionType(
-        upstream.segment_feature.__code__,
-        {**upstream.segment_feature.__globals__, "gaussian_filter_and_prominence_method": maxima},
-        argdefs=upstream.segment_feature.__defaults__,
-    )
+@njit(cache=True, nogil=True)
+def _merge_centroids_f64(mz, intensity, threshold, tolerance):
+    """Diameter-bounded float64 centroid merging without single-linkage chaining."""
+    n = len(mz)
+    out_mz = np.empty(n, dtype=np.float64)
+    out_y = np.empty(n, dtype=np.float64)
+    out_t = np.empty(n, dtype=np.float64)
+    count = 0
+    i = 0
+    while i < n:
+        anchor = mz[i]
+        total_y = intensity[i]
+        weighted_mz = mz[i] * intensity[i]
+        max_t = threshold[i]
+        j = i + 1
+        while j < n and mz[j] - anchor < tolerance:
+            y_j = intensity[j]
+            total_y += y_j
+            weighted_mz += mz[j] * y_j
+            if threshold[j] > max_t:
+                max_t = threshold[j]
+            j += 1
+        out_mz[count] = weighted_mz / total_y if total_y > 0.0 else anchor
+        out_y[count] = total_y
+        out_t[count] = max_t
+        count += 1
+        i = j
+    return out_mz[:count], out_y[:count], out_t[:count]
 
 
 def merge_centroids(mz, intensity, threshold, tolerance):
-    """Upstream float32 adjacent-centroid merging; thresholds are diagnostics."""
-    signals = np.column_stack((mz, intensity)).astype(np.float32)
-    if tolerance <= 0 or len(signals) <= 1:
-        return signals[:, 0], signals[:, 1], threshold
-    order = signals[:, 0].argsort()
-    starts = np.r_[0, np.flatnonzero(np.diff(signals[order, 0]) >= tolerance) + 1]
-    merged = upstream.centroid_signals(signals, tolerance)
-    return merged[:, 0], merged[:, 1], np.maximum.reduceat(threshold[order], starts)
+    """Float64 diameter-bounded adjacent-centroid merging."""
+    mz = np.ascontiguousarray(mz, dtype=np.float64)
+    intensity = np.ascontiguousarray(intensity, dtype=np.float64)
+    threshold = np.ascontiguousarray(threshold, dtype=np.float64)
+    if tolerance <= 0 or len(mz) <= 1:
+        return mz, intensity, threshold
+    if np.any(mz[1:] < mz[:-1]):
+        order = np.argsort(mz, kind="stable")
+        mz, intensity, threshold = mz[order], intensity[order], threshold[order]
+    if not np.any(np.diff(mz) < tolerance):
+        return mz, intensity, threshold
+    return _merge_centroids_f64(mz, intensity, threshold, float(tolerance))
 
 
 def preprocess_ms1(scan, config):
-    # Match the source's float32 scan representation before scientific decisions.
-    mz = scan.mz.astype(np.float32)
-    intensity = scan.intensity.astype(np.float32)
-    baseline, _, threshold = estimate_noise(mz, intensity, config)
+    """Float64 MS1 preprocessing: centroid profile first, then apply adaptive noise."""
+    mz = np.ascontiguousarray(scan.mz, dtype=np.float64)
+    intensity = np.ascontiguousarray(scan.intensity, dtype=np.float64)
     if scan.centroided:
+        _, _, threshold = estimate_noise(mz, intensity, config)
         keep = (intensity > threshold) & (mz > 0) & (mz < 100000)
         mz, intensity, threshold = mz[keep], intensity[keep], threshold[keep]
     else:
@@ -84,23 +75,55 @@ def preprocess_ms1(scan, config):
             raise ValueError(
                 f"Profile MS1 spectrum {scan.native_id}; set --profile-mode centroid to process it"
             )
-        mz, intensity, threshold = centroid_profile(
-            mz, intensity, baseline, threshold, config.profile_min_points, config.profile_gap_factor
-        )
+        if config.noise_mode == "none":
+            zeros = np.zeros(len(mz), dtype=np.float64)
+            floor = np.full(len(mz), float(config.min_intensity), dtype=np.float64)
+            mz, intensity, threshold = centroid_profile(
+                mz, intensity, zeros, floor, config.profile_min_points, config.profile_gap_factor
+            )
+        else:
+            # Estimate continuous non-zero baseline per bin (0 for zero-padded profiles)
+            # to reject single-bin spikes and keep moments pedestal-free, then apply the
+            # unified adaptive noise estimator to the resulting centroid heights.
+            base_raw = profile_baseline_bins(mz, intensity, float(config.noise_window_da))
+            support = np.maximum(base_raw, float(config.min_intensity))
+            cmz, cy, base_at_apex = centroid_profile(
+                mz,
+                intensity,
+                base_raw,
+                support,
+                config.profile_min_points,
+                config.profile_gap_factor,
+            )
+            _, _, thr = estimate_noise(cmz, cy, config)
+            threshold = np.maximum(thr, base_at_apex)
+            keep = (cy > threshold) & (cmz > 0) & (cmz < 100000)
+            mz, intensity, threshold = cmz[keep], cy[keep], threshold[keep]
     return merge_centroids(mz, intensity, threshold, config.centroid_mz_tolerance_da)
 
 
 def preprocess_ms2(scan, config):
-    """Original absolute/relative MS2 filter and adjacent-centroid merge."""
+    """Float64 MS2 centroiding (for profile MS2), intensity filtering and centroid merging."""
     if scan.mz is None:
         return
-    mz, intensity = scan.mz.astype(np.float32), scan.intensity.astype(np.float32)
-    absolute = 500.0 if config.ms2_min_intensity is None else config.ms2_min_intensity
-    cutoff = max(absolute, float(intensity.max(initial=0)) * config.ms2_relative_intensity)
+    mz = np.ascontiguousarray(scan.mz, dtype=np.float64)
+    intensity = np.ascontiguousarray(scan.intensity, dtype=np.float64)
+    if scan.centroided is False and len(mz) >= config.profile_min_points:
+        base_raw = profile_baseline_bins(mz, intensity, float(config.noise_window_da))
+        mz, intensity, _ = centroid_profile(
+            mz,
+            intensity,
+            base_raw,
+            base_raw,
+            config.profile_min_points,
+            config.profile_gap_factor,
+        )
+    absolute = 0.0 if config.ms2_min_intensity is None else float(config.ms2_min_intensity)
+    cutoff = max(absolute, float(intensity.max(initial=0.0)) * float(config.ms2_relative_intensity))
     keep = (mz > 0) & (mz < 100000) & (intensity > cutoff)
     mz, intensity = mz[keep], intensity[keep]
     scan.mz, scan.intensity, _ = merge_centroids(
-        mz, intensity, np.zeros(len(mz)), config.centroid_mz_tolerance_da
+        mz, intensity, np.zeros(len(mz), dtype=np.float64), config.centroid_mz_tolerance_da
     )
-    # find_best_ms2 uses NumPy's float32 sum, not the separate float64 TIC.
-    scan.fragment_intensity = float(np.sum(scan.intensity))
+    scan.fragment_intensity = float(np.sum(scan.intensity, dtype=np.float64))
+    scan.peak_count = int(len(scan.mz))

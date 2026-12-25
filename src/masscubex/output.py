@@ -45,7 +45,7 @@ NESTED_COLUMNS = {
 BOOLEAN_COLUMNS = {f.name for f in FEATURE_FIELDS if bool in (get_args(f.type) or (f.type,))}
 LEGACY_BOOLEAN_COLUMNS = {f.name for f in ALL_FIELDS if bool in (get_args(f.type) or (f.type,))}
 ROW_GROUP_SIZE = 8192
-TABLE_SCHEMA_VERSION = 13
+TABLE_SCHEMA_VERSION = 14
 # Named policies avoid accidentally rounding an identifier or a new measurement
 # as though it were an intensity. Both writers use Python binary64 half-even
 # rounding, including halfway cases; the in-memory Feature is never modified.
@@ -54,9 +54,14 @@ DECIMAL_PLACES = {
     "rt_apex_seconds": 2,
     "rt_start_seconds": 2,
     "rt_end_seconds": 2,
-    "peak_height": 1,
-    "peak_area": 1,
-    "apex_noise_threshold": 1,
+    "peak_height": 4,
+    "peak_area": 4,
+    "apex_noise_threshold": 4,
+    "fwhm_seconds": 2,
+    "noise_score": 4,
+    "best_ms2_precursor_mz": 5,
+    "best_ms2_isolation_width": 3,
+    "best_ms2_fragment_intensity": 4,
     "gaussian_similarity": 4,
 }
 RELATION_DECIMAL_PLACES = {
@@ -64,7 +69,7 @@ RELATION_DECIMAL_PLACES = {
     "mass_error_ppm": 2,
     "correlation": 4,
     "fragment_mz": 5,
-    "fragment_relative_intensity": 1,
+    "fragment_relative_intensity": 4,
 }
 OUTPUT_PRECISION = {
     "columns": DECIMAL_PLACES,
@@ -204,9 +209,15 @@ def feature_rows(features, config=None):
     """Validate finite scalars/evidence before either writer publishes a table."""
     columns = feature_columns(config)
     float_columns = FLOAT_COLUMNS.intersection(columns)
+    core_quant = ("mz", "peak_height", "peak_area")
     for index, feature in enumerate(features, 1):
         row = {name: getattr(feature, name) for name in columns[1:]}
         if any(row[name] is not None and not math.isfinite(row[name]) for name in float_columns):
+            raise ValueError(f"Non-finite feature value (numerical overflow) in feature {index}")
+        if any(
+            (val := getattr(feature, name)) is not None and not math.isfinite(val)
+            for name in core_quant
+        ):
             raise ValueError(f"Non-finite feature value (numerical overflow) in feature {index}")
         if "ion_relations" in row:
             row["ion_relations"] = _rounded_relations(feature.ion_relations, index)
@@ -265,6 +276,15 @@ def _parquet_batch(features, first_id, schema):
         if name in FLOAT_COLUMNS and pc.all(pc.is_finite(column)).as_py() is False:
             raise ValueError(f"Non-finite feature value (numerical overflow) in {name}")
         columns.append(column)
+    schema_names = {field.name for field in schema}
+    for extra in ("peak_height", "peak_area"):
+        if extra not in schema_names:
+            for offset, feature in enumerate(features):
+                val = getattr(feature, extra)
+                if val is not None and not math.isfinite(val):
+                    raise ValueError(
+                        f"Non-finite feature value (numerical overflow) in {extra} for feature {first_id + offset}"
+                    )
     return pa.Table.from_arrays(columns, schema=schema)
 
 
@@ -315,7 +335,7 @@ def iter_feature_rows(path):
                     for relation in row.get("ion_relations", ()):
                         keep_null = (
                             {"parent_ion", "fragment_ion"}
-                            if relation["relation"] in {"in_source_fragment", "neutral_loss"}
+                            if relation["relation"] == "in_source_fragment"
                             else set()
                         )
                         if relation.get("ms2_supported"):

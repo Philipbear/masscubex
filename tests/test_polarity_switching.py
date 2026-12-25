@@ -164,9 +164,9 @@ def test_separate_tuning_quantification_ms2_and_groups(
                 100000 * 3 * np.sqrt(2 * np.pi) + 169.5, rel=1e-5
             )
         else:
-            assert float(row["peak_height"]) == int(
-                np.float32(1 + 200000 * np.exp(-0.5 * (0.25 / 6) ** 2))
-            )
+            raw_expected = 1.0 + 200000.0 * np.exp(-0.5 * (0.25 / 6) ** 2)
+            expected_h = float(np.float32(raw_expected)) if precision == 32 else raw_expected
+            assert float(row["peak_height"]) == pytest.approx(expected_h, abs=1e-3)
             assert float(row["peak_area"]) == pytest.approx(
                 200000 * 6 * np.sqrt(2 * np.pi) + 169, rel=1e-5
             )

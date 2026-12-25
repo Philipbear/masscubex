@@ -8,6 +8,7 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.signal import find_peaks
 
 from .ms2 import MS2Assignment
+from .measurements import gaussian_similarity_and_fwhm, noise_score_at_apex
 from .tuning import config_for
 from .mass_tolerance import mass_radius
 
@@ -135,6 +136,10 @@ def refine_measurement(feature, measurement, config):
     feature.rt_apex_seconds = float(t[apex])
     feature.peak_height, feature.peak_area = float(y[apex]), area
     feature.scan_count = int(np.count_nonzero(y > 0))
+    gsim, fwhm = gaussian_similarity_and_fwhm(t, y, apex)
+    feature.gaussian_similarity = float(gsim)
+    feature.fwhm_seconds = float(fwhm)
+    feature.noise_score = float(noise_score_at_apex(y, apex))
     feature.intensity = feature.peak_height if config.quant_method == "peak_height" else area
     feature.ms1_quant_status = "gap_filled" if feature.scan_count else "no_ms1_signal"
     feature.gapfill_status = "peak_bounds" if feature.scan_count > 1 else "single_observation"
@@ -143,13 +148,14 @@ def refine_measurement(feature, measurement, config):
 
 
 def merge_refined(features, assignments, first, config, configs):
-    """Deduplicate only seeds that recover the same polarity, mass and MS1 apex."""
+    """Deduplicate seeds recovering the same polarity, mass and MS1 peak apex."""
     retained = features[:first]
     mapping = {i: i for i in range(first)}
     index = []
     for old_index, feature in enumerate(features[first:], first):
         effective = config_for(feature.polarity, config, configs)
         radius = _radius(feature.mz, effective)
+        apex_tol = max(1e-6, float(effective.ms2_rt_tolerance))
         matches = []
         if feature.gapfill_status == "peak_bounds" and feature.polarity != "unknown":
             left = bisect_left(index, (feature.mz - radius, -1))
@@ -158,7 +164,7 @@ def merge_refined(features, assignments, first, config, configs):
                 previous = retained[j]
                 if (
                     previous.polarity == feature.polarity
-                    and abs(previous.rt_apex_seconds - feature.rt_apex_seconds) <= 1e-6
+                    and abs(previous.rt_apex_seconds - feature.rt_apex_seconds) <= apex_tol
                     and previous.rt_start_seconds - effective.ms2_rt_tolerance
                     <= feature.seed_rt_seconds
                     <= previous.rt_end_seconds + effective.ms2_rt_tolerance

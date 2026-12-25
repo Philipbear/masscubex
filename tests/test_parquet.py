@@ -109,7 +109,7 @@ def test_formats_round_measurements_preserve_identifiers_nulls_and_evidence(tmp_
     assert table["peak_height"][0].as_py() is None
     assert table["ms2_scan_numbers"][0].as_py() == [None, 9223372036854775807]
     assert pq.read_metadata(b).row_group(0).column(0).compression == "ZSTD"
-    assert table.schema.metadata[b"masscubex.table_schema"] == b"13"
+    assert table.schema.metadata[b"masscubex.table_schema"] == b"14"
     assert json.loads(table.schema.metadata[b"masscubex.output_precision"]) == OUTPUT_PRECISION
     assert set(FEATURE_COLUMNS).isdisjoint(
         {
@@ -119,10 +119,7 @@ def test_formats_round_measurements_preserve_identifiers_nulls_and_evidence(tmp_
             "best_ms2_score",
             "apex_threshold_ratio",
             "best_ms2_native_id",
-            "best_ms2_spectrum_index",
-            "gapfill_status",
             "gapfill_mz_radius_da",
-            "best_ms2_fragment_intensity",
             "best_ms2_precursor_intensity_source",
             "best_ms2_precursor_intensity",
             "seed_precursor_mz",
@@ -132,14 +129,13 @@ def test_formats_round_measurements_preserve_identifiers_nulls_and_evidence(tmp_
             "ms2_spectrum_indices",
             "is_isotope",
             "segmentation_status",
-            "scan_count",
             "peak_area",
             "ion_relations",
             "apex_noise_threshold",
             "gaussian_similarity",
         }
     )
-    assert len(FEATURE_COLUMNS) == 15
+    assert len(FEATURE_COLUMNS) == 26
 
 
 def test_rounding_is_output_only_and_tsv_has_fixed_decimal_places(tmp_path):
@@ -180,11 +176,11 @@ def test_rounding_is_output_only_and_tsv_has_fixed_decimal_places(tmp_path):
             assert len(row[name].split(".")[1]) == digits
     assert row["mz"] == "100.12346"
     assert row["rt_apex_seconds"] == "12.35"
-    assert row["peak_height"] == "2.7"
+    assert row["peak_height"] == "2.6750"
     assert row["gaussian_similarity"] == "0.9123"
     relation = json.loads(row["ion_relations"])[0]
     assert relation["correlation"] == 0.9877
-    assert relation["fragment_relative_intensity"] == 0.6
+    assert relation["fragment_relative_intensity"] == 0.5679
     assert "seed_precursor_mz" not in row and "seed_rt_seconds" not in row
     assert list(iter_feature_rows(tsv)) == list(iter_feature_rows(parquet))
 
@@ -244,15 +240,15 @@ def test_requested_columns_and_empty_schemas(
     (row,) = iter_feature_rows(path)
     assert set(row) & {"peak_height", "peak_area"} == measurements
     assert ("ion_relations" in row) is relations
-    assert "scan_count" not in row
+    assert "scan_count" in row
     assert ("apex_noise_threshold" in row) is config.include_apex_noise_threshold
     assert ("gaussian_similarity" in row) is config.include_gaussian_similarity
     if config.include_apex_noise_threshold:
-        assert row["apex_noise_threshold"] == 1.2
+        assert row["apex_noise_threshold"] == 1.234
     if config.include_gaussian_similarity:
         assert row["gaussian_similarity"] == 0.8765
     assert list(row) == feature_columns(config)
-    for key, value in {"peak_height": 12.3, "peak_area": 45.7}.items():
+    for key, value in {"peak_height": 12.34, "peak_area": 45.67}.items():
         if key in measurements:
             assert row[key] == value
     assert feature == before
@@ -318,7 +314,7 @@ def test_default_parquet_explicit_tsv_and_format_mismatch(sample_file, tmp_path)
     assert result.output.endswith(".features.parquet")
     metadata = json.loads(Path(result.output + ".json").read_text())
     assert metadata["output_format"] == "parquet"
-    assert metadata["schema_version"] == 13
+    assert metadata["schema_version"] == 14
     assert metadata["output_columns"] == FEATURE_COLUMNS
     assert metadata["output_precision"] == OUTPUT_PRECISION
     assert metadata["output_bytes"] == Path(result.output).stat().st_size

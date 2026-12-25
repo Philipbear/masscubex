@@ -24,7 +24,7 @@ DEFAULT_WORKER_RECYCLE_FILES = 8
 
 def _supported(path):
     try:
-        file_format(path)
+        file_format(path, sniff=False)
         return True
     except ValueError:
         return False
@@ -317,9 +317,11 @@ _SETTING_FLAGS = (
     ("profile_min_points", "--profile-min-points", int),
     ("profile_gap_factor", "--profile-gap-factor", float),
     ("smoothing_sigma", "--smoothing-sigma", float),
+    ("smoothing_seconds", "--smoothing-seconds", float),
     ("peak_prominence", "--peak-prominence", float),
     ("peak_noise_score_limit", "--peak-noise-score-limit", float),
     ("peak_distance", "--peak-distance", int),
+    ("peak_distance_seconds", "--peak-distance-seconds", float),
     ("segmentation_passes", "--segmentation-passes", int),
     ("ms2_mz_tolerance_ppm", "--ms2-mz-ppm", float),
     ("ms2_mz_tolerance_da", "--ms2-mz-da", float),
@@ -349,9 +351,8 @@ _CHOICES = {
     "ion_mobility_policy": ("collapse", "error"),
     "quant_method": ("peak_height", "peak_area"),
     "noise_mode": ("adaptive", "none"),
-    "noise_estimator": ("low_tail", "clipped", "consistency"),
+    "noise_estimator": ("robust", "low_tail", "clipped", "consistency"),
     "noise_layout": ("bins", "sliding"),
-    "noise_sigma": (3.0,),
     "profile_mode": ("centroid", "reject"),
     "best_ms2": ("fragment_intensity", "precursor_intensity", "apex"),
 }
@@ -455,7 +456,7 @@ def _parser():
         if name in TUNABLE_FIELDS:
             help_ += "; calibrated only with --auto-tune unless explicitly overridden"
         if name == "ms2_min_intensity":
-            help_ = "Fixed MS2 floor (default: 10000 for an orbitrap header keyword, otherwise 500)"
+            help_ = "Absolute MS2 fragment floor (default: 0.0; relative filter via --ms2-relative-intensity)"
         if name == "quant_method":
             help_ = "Primary output measurement: peak_height (default) or peak_area"
         if name == "dia_policy":
@@ -471,9 +472,9 @@ def _parser():
         if name == "noise_fraction":
             help_ += "; weakest positive fraction in (0, 1], low_tail only"
         if name == "noise_estimator":
-            help_ += "; consistency enables signal-preserving multi-scan background estimation"
+            help_ += "; robust (default) adapts automatically to sparse Orbitrap and dense Q-TOF spectra"
         if name == "noise_sigma":
-            help_ += "; fixed at 3; --noise-fraction adjusts the low_tail background subset"
+            help_ += "; sigma multiplier above background (default: 3.5)"
         if name == "scan_cache_mb":
             help_ += "; per-worker decoded scan budget in MiB; 0 disables replay"
         if name == "tuning_peak_limit":
@@ -511,7 +512,12 @@ def _parser():
         (
             "include_gaussian_similarity",
             "--include-gaussian-similarity",
-            "Export the upstream Gaussian peak-shape score",
+            "Export the Gaussian peak-shape score",
+        ),
+        (
+            "include_tuning_representatives",
+            "--include-tuning-representatives",
+            "Include verbose per-peak representative lists in the JSON tuning sidecar",
         ),
         (
             "auto_tune",
@@ -522,12 +528,17 @@ def _parser():
         (
             "peak_shape_guard",
             "--peak-shape-guard",
-            "Keep traces unsplit above the trace-noise limit",
+            "Keep traces unsplit above the trace-noise limit and reject low-Gaussian sawtooth artifacts",
         ),
         (
             "assume_centroid",
             "--assume-centroid",
             "Allow missing mode metadata; never relabel profile scans",
+        ),
+        (
+            "infer_ms1_representation",
+            "--infer-ms1-representation",
+            "Infer profile vs centroid representation across scans when MS1 representation metadata is missing",
         ),
         ("associate_ms2", "--ms2", "Associate MS2 scans and select a representative scan"),
         (
@@ -538,12 +549,12 @@ def _parser():
         (
             "group_ions",
             "--group-ions",
-            "Annotate candidate adduct and source-fragment relationships",
+            "Annotate candidate isotope, adduct, neutral-loss and source-fragment relationships",
         ),
         (
             "group_isf",
             "--isf",
-            "Include water-loss and MS2-supported fragment candidates during grouping",
+            "Include MS2-supported in-source fragment candidates during grouping",
         ),
     ):
         extract.add_argument(

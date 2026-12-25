@@ -49,14 +49,12 @@ def test_independent_minimum_evidence_and_outliers():
     assert tuned.mz_tolerance_ppm == pytest.approx(5)
     assert tuned.ms2_mz_tolerance_ppm == pytest.approx(14)
     assert tuned.precursor_max_age_seconds == 1
-    assert tuned.noise_sigma == 3 and tuned.noise_fraction == 0.1
-    # Upstream splitting/grouping settings stay fixed during mass calibration.
-    for name in (
-        "smoothing_seconds",
-        "peak_distance_seconds",
-        "group_rt_tolerance",
-        "max_gap_seconds",
-    ):
+    assert tuned.noise_sigma == 3.5 and tuned.noise_fraction == 0.1
+    # Physical gap and grouping RT tolerances are calibrated from cycle time & FWHM;
+    # smoothing_seconds / peak_distance_seconds remain fixed unless explicitly set.
+    assert tuned.max_gap_seconds == pytest.approx(3.0)
+    assert tuned.group_rt_tolerance == pytest.approx(1.5)
+    for name in ("smoothing_seconds", "peak_distance_seconds"):
         assert getattr(tuned, name) == getattr(base, name)
         assert name not in info["applied_parameters"]
     _, few = derive_settings(peaks(19), [0.5] * 100, spectra, base, "positive")
@@ -89,18 +87,21 @@ def test_overrides_and_unknown_polarity_are_protected():
     assert unknown.mz_tolerance_ppm == Config().mz_tolerance_ppm == 0
 
 
-@pytest.mark.parametrize("missing_scans, expected_traces", [(10, 1), (11, 2)])
-def test_mass_calibration_preserves_scan_count_gap_rule(missing_scans, expected_traces):
+@pytest.mark.parametrize("missing_scans, expected_traces", [(3, 1), (4, 2)])
+def test_mass_calibration_tunes_physical_gap_and_respects_explicit_override(
+    missing_scans, expected_traces
+):
     tuned, info = derive_settings(peaks(), [0.5] * 100, [], Config(min_scans=1), "positive")
     assert info["status"] == "tuned"
-    assert tuned.max_gap_seconds == 0 and "max_gap_seconds" not in info["applied_parameters"]
+    assert tuned.max_gap_seconds > 0 and "max_gap_seconds" in info["applied_parameters"]
+    # When gaps are within max_gap_seconds (0.5 s spacing), max_gap_scans=3 governs splitting.
     tracker = TraceTracker(tuned)
-    traces = tracker.add(np.array([100.0]), np.array([100.0]), np.array([0.0]), 0)
+    traces = tracker.add(np.array([100.0]), np.array([100.0]), np.array([0.0]), 0.0)
     for i in range(1, missing_scans + 1):
-        traces.extend(tracker.add(np.array([]), np.array([]), np.array([]), i * 100.0))
+        traces.extend(tracker.add(np.array([]), np.array([]), np.array([]), i * 0.5))
     traces.extend(
         tracker.add(
-            np.array([100.0]), np.array([80.0]), np.array([0.0]), (missing_scans + 1) * 100.0
+            np.array([100.0]), np.array([80.0]), np.array([0.0]), (missing_scans + 1) * 0.5
         )
     )
     traces.extend(tracker.flush())

@@ -8,11 +8,14 @@ encodings fail explicitly instead of producing an apparently valid table.
 from dataclasses import dataclass
 from pathlib import Path
 import base64
+import binascii
 import math
 import re
+import struct
 import zlib
 
 from lxml import etree
+from numba import njit
 import numpy as np
 
 from .array_validation import normalized_arrays
@@ -57,6 +60,9 @@ class Scan:
     ion_mobility_scans: int = 0
     ion_mobility_array_collapsed: bool = False
     ion_mobility_profile_inferred: bool = False
+    inferred_representation: bool = False
+    collapsed_native_ids: tuple[str, ...] = ()
+    _im_drift_seconds: float | None = None
 
 
 @dataclass(slots=True)
@@ -78,6 +84,7 @@ class MS2Scan:
     intensity: np.ndarray | None = None
     intensity_source: str = "unavailable"
     fragment_intensity: float | None = None
+    peak_count: int | None = None
     polarity_source: str = "metadata"
     _intensity_polarity: str | None = None
 
@@ -94,11 +101,15 @@ def _scan_number(native_id):
     return int(match.group(1)) if match else None
 
 
-def _optional_number(value, *, positive=False):
+def _optional_number(value, *, positive=False, allow_sentinel_negative=False):
     if value is None or value == "":
         return None
     number = float(value)
-    if not math.isfinite(number) or number < 0 or (positive and number == 0):
+    if not math.isfinite(number):
+        raise ValueError(f"Invalid spectrum metadata number: {value}")
+    if number < 0 or (positive and number == 0):
+        if allow_sentinel_negative:
+            return None
         raise ValueError(f"Invalid spectrum metadata number: {value}")
     return number
 
@@ -191,7 +202,165 @@ def _arrays(mz, intensity, *, profile=False):
 
 
 def _base64(text):
-    return base64.b64decode("".join((text or "").split()), validate=True)
+    cleaned = "".join((text or "").split())
+    try:
+        return base64.b64decode(cleaned, validate=True)
+    except binascii.Error as error:
+        # Some converters (e.g. DMS_conversion) append an extra '=' when payload
+        # length % 4 == 3. Strip excess trailing '=' and retry strict decoding;
+        # downstream zlib and array-length checks still enforce data integrity.
+        stripped = cleaned.rstrip("=")
+        if len(stripped) < len(cleaned) and len(stripped) % 4 != 1:
+            padded = stripped + "=" * ((-len(stripped)) % 4)
+            try:
+                return base64.b64decode(padded, validate=True)
+            except binascii.Error:
+                pass
+        raise ValueError(str(error)) from error
+
+
+@njit(cache=True, nogil=True)
+def _decode_numpress_pic(data):
+    """Safe MS-Numpress PIC decoder (avoids pynumpress C++ abort/segfault)."""
+    n = len(data)
+    if n == 0:
+        return np.empty(0, dtype=np.float64), True
+    out = np.empty(2 * n, dtype=np.float64)
+    count = 0
+    ri = 0
+    half = False
+    while ri < n:
+        if ri == n - 1 and half and (data[ri] & 0x0F) == 0:
+            break
+        if not half:
+            head = (data[ri] >> 4) & 0x0F
+            half = True
+        else:
+            head = data[ri] & 0x0F
+            ri += 1
+            half = False
+        if head > 8:
+            return np.empty(0, dtype=np.float64), False
+        if head == 8:
+            out[count] = 0.0
+            count += 1
+            continue
+        k = 8 - head
+        val = np.uint64(0)
+        for j in range(k):
+            if ri >= n:
+                return np.empty(0, dtype=np.float64), False
+            if not half:
+                nib = (data[ri] >> 4) & 0x0F
+                half = True
+            else:
+                nib = data[ri] & 0x0F
+                ri += 1
+                half = False
+            val |= np.uint64(nib) << np.uint64(4 * j)
+        out[count] = float(val)
+        count += 1
+    return out[:count], True
+
+
+@njit(cache=True, nogil=True)
+def _decode_numpress_linear(data):
+    """Safe MS-Numpress linear decoder, including valid 1-peak (12-byte) payloads."""
+    n = len(data)
+    if n < 8:
+        return np.empty(0, dtype=np.float64), False
+    if n == 8:
+        return np.empty(0, dtype=np.float64), True
+    if n < 12 or (n > 12 and n < 16):
+        return np.empty(0, dtype=np.float64), False
+    out = np.empty(2 * max(1, n - 16) + 2, dtype=np.int64)
+    out[0] = (
+        np.int64(data[8])
+        | (np.int64(data[9]) << 8)
+        | (np.int64(data[10]) << 16)
+        | (np.int64(data[11]) << 24)
+    )
+    if n == 12:
+        return out[:1].astype(np.float64), True
+    out[1] = (
+        np.int64(data[12])
+        | (np.int64(data[13]) << 8)
+        | (np.int64(data[14]) << 16)
+        | (np.int64(data[15]) << 24)
+    )
+    count = 2
+    ri = 16
+    half = False
+    while ri < n:
+        if ri == n - 1 and half and (data[ri] & 0x0F) == 0:
+            break
+        if not half:
+            head = (data[ri] >> 4) & 0x0F
+            half = True
+        else:
+            head = data[ri] & 0x0F
+            ri += 1
+            half = False
+        if head > 8:
+            k = 16 - head
+            val = np.uint32(0xFFFFFFFF) << np.uint32(4 * k)
+        elif head == 8:
+            k = 0
+            val = np.uint32(0)
+        else:
+            k = 8 - head
+            val = np.uint32(0)
+        for j in range(k):
+            if ri >= n:
+                return np.empty(0, dtype=np.float64), False
+            if not half:
+                nib = (data[ri] >> 4) & 0x0F
+                half = True
+            else:
+                nib = data[ri] & 0x0F
+                ri += 1
+                half = False
+            val |= np.uint32(nib) << np.uint32(4 * j)
+        diff = np.int64(np.int32(val))
+        extrap = out[count - 1] + (out[count - 1] - out[count - 2])
+        out[count] = extrap + diff
+        count += 1
+    return out[:count].astype(np.float64), True
+
+
+def _decode_numpress(mode, raw, expected_length):
+    if not raw:
+        if expected_length == 0:
+            return np.empty(0, dtype=np.float64)
+        raise ValueError(f"Empty MS-Numpress {mode} payload for length {expected_length}")
+    if mode == "slof":
+        if len(raw) < 8 or (len(raw) - 8) % 2 != 0:
+            raise ValueError("Corrupt MS-Numpress slof payload length")
+        if len(raw) == 8:
+            return np.empty(0, dtype=np.float64)
+        fixed_point = struct.unpack(">d", raw[:8])[0]
+        if not math.isfinite(fixed_point) or fixed_point == 0.0:
+            raise ValueError("Invalid MS-Numpress slof fixed point")
+        encoded = np.frombuffer(raw, dtype="<u2", offset=8)
+        return np.exp(encoded.astype(np.float64) / fixed_point) - 1.0
+    if mode == "linear":
+        if len(raw) < 8:
+            raise ValueError("Corrupt MS-Numpress linear payload")
+        if len(raw) == 8:
+            return np.empty(0, dtype=np.float64)
+        fixed_point = struct.unpack(">d", raw[:8])[0]
+        if not math.isfinite(fixed_point) or fixed_point == 0.0:
+            raise ValueError("Invalid MS-Numpress linear fixed point")
+        values, ok = _decode_numpress_linear(np.frombuffer(raw, dtype=np.uint8))
+        if not ok:
+            raise ValueError("Corrupt MS-Numpress linear payload")
+        return values / fixed_point
+    if mode == "pic":
+        values, ok = _decode_numpress_pic(np.frombuffer(raw, dtype=np.uint8))
+        if not ok:
+            raise ValueError("Corrupt MS-Numpress pic payload")
+        return values
+    raise ValueError(f"Unsupported MS-Numpress mode: {mode}")
 
 
 _NUMPRESS = {
@@ -234,20 +403,14 @@ def _mzml_binary(element, params, *, expected_length):
     # Only a declared empty array with no payload gets this compatibility path;
     # nonempty payloads must still pass decompression and array-length checks.
     if expected_length == 0 and not raw:
-        if int(element.get("encodedLength", "0")) != 0:
+        encoded_length = element.get("encodedLength")
+        if encoded_length not in (None, "", "0") and int(encoded_length) != 0:
             raise ValueError("Empty mzML binary payload has nonzero encodedLength")
         return np.empty(0, dtype=dtype)
     if "MS:1000574" in params or (numpress and _NUMPRESS[numpress[0]][1]):
         raw = zlib.decompress(raw)
     if numpress:
-        try:
-            import pynumpress
-        except ImportError as error:
-            raise ValueError(
-                "MS-Numpress input requires: pip install 'masscubex[numpress]'"
-            ) from error
-        decoder = getattr(pynumpress, "decode_" + _NUMPRESS[numpress[0]][0])
-        return decoder(np.frombuffer(raw, dtype=np.uint8))
+        return _decode_numpress(_NUMPRESS[numpress[0]][0], raw, expected_length)
     return np.frombuffer(raw, dtype=dtype)
 
 
@@ -287,16 +450,8 @@ def _ion_mobility_terms(spectrum_params, scan_params):
     return has_faims, has_collapsible
 
 
-def _count_im_profile_shoulders(mz, intensity):
-    """Count strong local maxima with symmetric 5-point regular-grid profile shoulders.
-
-    Raw Bruker timsTOF TOF-bin exports (both combined and uncollapsed) are often
-    labelled MS:1000127 (centroid) despite storing consecutive uniform-grid TOF
-    bins (~1.3-4 mDa spacing) across every peak. Requiring strict 5-point
-    monotonic shoulders on a tight regular grid (<=20 mDa step, <=1.25x ratio)
-    separates un-centroided TOF-bin profiles from true centroids without false
-    positives.
-    """
+def _count_profile_shoulders(mz, intensity, *, max_step_da=0.02, max_ratio=1.25, max_span_da=1.0):
+    """Count strong local maxima with symmetric 5-point regular-grid profile shoulders."""
     if mz.size < 5:
         return 0
     maxima = np.flatnonzero(
@@ -316,9 +471,19 @@ def _count_im_profile_shoulders(mz, intensity):
         spacing = np.diff(mz[apex - 2 : apex + 3])
         smin = float(spacing.min())
         smax = float(spacing.max())
-        if 0 < smin and smax <= 1.25 * smin and smax <= 0.02:
+        if (
+            0 < smin
+            and smax <= max_ratio * smin
+            and (max_step_da is None or smax <= max_step_da)
+            and float(spacing.sum()) <= max_span_da
+        ):
             hits += 1
     return hits
+
+
+def _count_im_profile_shoulders(mz, intensity):
+    """Count strong local maxima with symmetric 5-point regular-grid TOF-bin shoulders."""
+    return _count_profile_shoulders(mz, intensity, max_step_da=0.02, max_ratio=1.25, max_span_da=1.0)
 
 
 class _IMProfileDetector:
@@ -353,6 +518,11 @@ class _IMProfileDetector:
         self.buffered_bytes = 0
         self.buffer = []
 
+    def _decide(self):
+        return (self.total_hits >= 4 and self.frames_with_hit >= 2) or (
+            self.frames_with_hit == 1 and self.total_hits >= 8
+        )
+
     def _apply(self, item):
         if (
             self.inferred_profile
@@ -386,7 +556,9 @@ class _IMProfileDetector:
                 or self.buffered_bytes >= self.max_bytes
                 or len(self.buffer) >= 128
             ):
-                self.inferred_profile = False
+                # Evaluate accumulated evidence when hitting buffer limits; never
+                # force False on large timsTOF frames that exceed max_bytes in 1-2 frames.
+                self.inferred_profile = self._decide()
                 self.decided = True
                 yield from self._drain()
             return
@@ -395,7 +567,7 @@ class _IMProfileDetector:
                 self.buffered_bytes += item.mz.nbytes + item.intensity.nbytes
             self.buffer.append(item)
             if self.buffered_bytes >= self.max_bytes or len(self.buffer) >= 256:
-                self.inferred_profile = self.total_hits >= 4 and self.frames_with_hit >= 2
+                self.inferred_profile = self._decide()
                 self.decided = True
                 yield from self._drain()
             return
@@ -410,8 +582,107 @@ class _IMProfileDetector:
 
     def flush(self):
         if not self.decided:
-            # Short files with fewer than max_frames still qualify with >=4 hits across >=2 frames.
-            self.inferred_profile = self.total_hits >= 4 and self.frames_with_hit >= 2
+            self.inferred_profile = self._decide()
+            self.decided = True
+        yield from self._drain()
+
+
+class _UnlabelledMS1Detector:
+    """Bounded file-level centroid/profile detector for MS1 scans missing mode metadata.
+
+    Buffers up to ``max_frames`` unlabelled MS1 scans (or ``max_bytes``) so sparse
+    or empty scans in an unlabelled profile file receive one consistent decision.
+    """
+
+    __slots__ = (
+        "max_frames",
+        "max_bytes",
+        "decided",
+        "inferred_profile",
+        "frames_seen",
+        "frames_with_hit",
+        "total_hits",
+        "buffered_bytes",
+        "buffer",
+    )
+
+    def __init__(self, max_frames=16, max_bytes=8 * 1024 * 1024):
+        self.max_frames = max_frames
+        self.max_bytes = max_bytes
+        self.decided = False
+        self.inferred_profile = False
+        self.frames_seen = 0
+        self.frames_with_hit = 0
+        self.total_hits = 0
+        self.buffered_bytes = 0
+        self.buffer = []
+
+    def _decide(self):
+        return (self.total_hits >= 4 and self.frames_with_hit >= 2) or (
+            self.frames_with_hit == 1 and self.total_hits >= 4
+        )
+
+    def _apply(self, item):
+        if isinstance(item, Scan) and item.inferred_representation:
+            if self.inferred_profile:
+                item.centroided = False
+            else:
+                item.centroided = True
+                if item.intensity.size and not np.all(item.intensity > 0):
+                    keep = item.intensity > 0
+                    item.mz = item.mz[keep]
+                    item.intensity = item.intensity[keep]
+        return item
+
+    def push(self, item):
+        if self.decided:
+            yield self._apply(item)
+            return
+        if isinstance(item, Scan) and item.inferred_representation:
+            if item.mz.size >= 5:
+                hits = _count_profile_shoulders(
+                    item.mz, item.intensity, max_step_da=None, max_ratio=1.5, max_span_da=1.0
+                )
+                self.frames_seen += 1
+                self.total_hits += hits
+                if hits > 0:
+                    self.frames_with_hit += 1
+            self.buffered_bytes += item.mz.nbytes + item.intensity.nbytes
+            self.buffer.append(item)
+            if self.total_hits >= 8 and self.frames_with_hit >= 2:
+                self.inferred_profile = True
+                self.decided = True
+                yield from self._drain()
+            elif (
+                self.frames_seen >= self.max_frames
+                or self.buffered_bytes >= self.max_bytes
+                or len(self.buffer) >= 128
+            ):
+                self.inferred_profile = self._decide()
+                self.decided = True
+                yield from self._drain()
+            return
+        if self.buffer:
+            if item.mz is not None:
+                self.buffered_bytes += item.mz.nbytes + item.intensity.nbytes
+            self.buffer.append(item)
+            if self.buffered_bytes >= self.max_bytes or len(self.buffer) >= 256:
+                self.inferred_profile = self._decide()
+                self.decided = True
+                yield from self._drain()
+            return
+        yield item
+
+    def _drain(self):
+        items = self.buffer
+        self.buffer = []
+        self.buffered_bytes = 0
+        for item in items:
+            yield self._apply(item)
+
+    def flush(self):
+        if not self.decided:
+            self.inferred_profile = self._decide()
             self.decided = True
         yield from self._drain()
 
@@ -434,11 +705,15 @@ class _IMFrameBuffer:
         "rt",
         "polarity",
         "native_id",
+        "native_ids",
         "centroided",
+        "inferred_representation",
         "spectrum_index",
         "acquisition_range",
         "invalid_acquisition_range",
         "has_im_array",
+        "first_drift_seconds",
+        "last_drift_seconds",
         "mz_parts",
         "intensity_parts",
     )
@@ -447,24 +722,49 @@ class _IMFrameBuffer:
         self.rt = scan.rt
         self.polarity = scan.polarity
         self.native_id = scan.native_id
+        self.native_ids = [scan.native_id] if scan.native_id else []
         self.centroided = scan.centroided
+        self.inferred_representation = scan.inferred_representation
         self.spectrum_index = scan.spectrum_index
         self.acquisition_range = scan.acquisition_range
         self.invalid_acquisition_range = scan.invalid_acquisition_range
         self.has_im_array = scan.ion_mobility_array_collapsed
+        self.first_drift_seconds = scan._im_drift_seconds
+        self.last_drift_seconds = scan._im_drift_seconds
         self.mz_parts = [scan.mz]
         self.intensity_parts = [scan.intensity]
 
     def matches(self, scan):
-        return scan.polarity == self.polarity and scan.rt == self.rt
+        if scan.polarity != self.polarity:
+            return False
+        if scan.rt == self.rt:
+            return True
+        # Handle Waters Synapt / Agilent IM-QTOF exports where scan.rt = frame_rt + drift_time.
+        if (
+            self.first_drift_seconds is not None
+            and self.last_drift_seconds is not None
+            and scan._im_drift_seconds is not None
+            and scan._im_drift_seconds > self.last_drift_seconds
+            and abs(
+                (scan.rt - scan._im_drift_seconds) - (self.rt - self.first_drift_seconds)
+            )
+            <= 1e-3
+        ):
+            return True
+        return False
 
     def add(self, scan):
         if scan.centroided != self.centroided:
             raise ValueError(
                 f"Ion-mobility MS1 frame at {self.rt}s mixes centroid and profile spectra"
             )
+        if scan.native_id:
+            self.native_ids.append(scan.native_id)
+        self.inferred_representation |= scan.inferred_representation
         self.has_im_array |= scan.ion_mobility_array_collapsed
         self.invalid_acquisition_range |= scan.invalid_acquisition_range
+        if scan._im_drift_seconds is not None:
+            self.last_drift_seconds = scan._im_drift_seconds
         if scan.acquisition_range is not None:
             if self.acquisition_range is None:
                 self.acquisition_range = scan.acquisition_range
@@ -550,7 +850,44 @@ class _IMFrameBuffer:
             self.invalid_acquisition_range,
             ion_mobility_scans=count,
             ion_mobility_array_collapsed=self.has_im_array,
+            inferred_representation=self.inferred_representation,
+            collapsed_native_ids=tuple(self.native_ids) if len(self.native_ids) > 1 else (),
         )
+
+
+def _mzml_drift_seconds(scan_params):
+    """Extract MS:1002476 ion mobility drift time converted to seconds, if present."""
+    term = scan_params.get("MS:1002476")
+    if term is None:
+        return None
+    raw = term.get("value")
+    if raw is None or str(raw).strip() == "":
+        return None
+    value = float(raw)
+    if not math.isfinite(value):
+        return None
+    unit = term.get("unitAccession") or term.get("unitName", "").lower()
+    factors = {
+        "UO:0000028": 0.001,
+        "millisecond": 0.001,
+        "UO:0000010": 1.0,
+        "second": 1.0,
+        "UO:0000029": 1e-6,
+        "microsecond": 1e-6,
+        "": 0.001,  # Default drift time unit in mzML is milliseconds.
+    }
+    factor = factors.get(unit)
+    return value * factor if factor is not None else None
+
+
+def _mzml_scan_params(element, groups):
+    """Collect scan parameters across all <scanList>/<scan> children."""
+    merged = {}
+    for scan in element.findall("{*}scanList/{*}scan"):
+        for key, value in _params(scan, groups).items():
+            if key not in merged:
+                merged[key] = value
+    return merged
 
 
 def _mzml_scan(
@@ -562,6 +899,8 @@ def _mzml_scan(
     index=-1,
     sum_ms2=False,
     ion_mobility_policy="collapse",
+    infer_ms1_representation=False,
+    file_mode=None,
 ):
     params = _params(element, groups)
     if params.keys() & NON_MS_SPECTRUM_TERMS:
@@ -570,17 +909,19 @@ def _mzml_scan(
         raise ValueError("mzML spectrum has no MS level")
     level = int(params["MS:1000511"]["value"])
     if level == 2 and include_ms2:
+        do_decode = decode_ms2() if callable(decode_ms2) else bool(decode_ms2)
+        do_sum = sum_ms2() if callable(sum_ms2) else bool(sum_ms2)
         return _mzml_ms2(
-            element, groups, params, decode_ms2, index, sum_ms2, ion_mobility_policy
+            element, groups, params, do_decode, index, do_sum, ion_mobility_policy
         )
     if level != 1:
         return None
     native_id = element.get("id", "")
-    mode = False if "MS:1000128" in params else True if "MS:1000127" in params else None
-    _centroid(mode, assume_centroid, native_id)
+    mode = False if "MS:1000128" in params else True if "MS:1000127" in params else file_mode
+    inferred = mode is None and infer_ms1_representation and not assume_centroid
+    _centroid(mode, assume_centroid or inferred, native_id)
     polarity = _polarity(params)
-    scan = element.find("{*}scanList/{*}scan")
-    scan_params = _params(scan, groups) if scan is not None else {}
+    scan_params = _mzml_scan_params(element, groups)
     has_faims, has_collapsible_im = _ion_mobility_terms(params, scan_params)
     if has_faims:
         raise ValueError(
@@ -590,7 +931,8 @@ def _mzml_scan(
     if has_collapsible_im and ion_mobility_policy == "error":
         raise ValueError("Ion-mobility-resolved MS1 scans must be collapsed before extraction")
     rt = _mzml_time(scan_params, native_id, required=True)
-    mz, intensity, has_im_array = _mzml_arrays(element, groups, profile=mode is False)
+    drift_s = _mzml_drift_seconds(scan_params) if has_collapsible_im else None
+    mz, intensity, has_im_array = _mzml_arrays(element, groups, profile=mode is False or inferred)
     if has_im_array and ion_mobility_policy == "error":
         raise ValueError("Ion-mobility-resolved MS1 scans must be collapsed before extraction")
     ranges, invalid = [], False
@@ -618,11 +960,13 @@ def _mzml_scan(
         invalid,
         ion_mobility_scans=1 if is_im else 0,
         ion_mobility_array_collapsed=has_im_array,
+        inferred_representation=inferred,
+        _im_drift_seconds=drift_s,
     )
 
 
 def _mzml_time(scan_params, native_id, required=False):
-    time = scan_params.get("MS:1000016")
+    time = scan_params.get("MS:1000016") or scan_params.get("MS:1000894")
     if time is None:
         if required:
             raise ValueError(f"MS1 spectrum {native_id} has no scan start time")
@@ -692,8 +1036,7 @@ def _mzml_ms2(
     ion_mobility_policy="collapse",
 ):
     native_id = element.get("id", "")
-    scan = element.find("{*}scanList/{*}scan")
-    scan_params = _params(scan, groups) if scan is not None else {}
+    scan_params = _mzml_scan_params(element, groups)
     mode = False if "MS:1000128" in params else True if "MS:1000127" in params else None
     result = MS2Scan(
         _mzml_time(scan_params, native_id),
@@ -715,27 +1058,35 @@ def _mzml_ms2(
         result.precursor_ref = precursor.get("spectrumRef")
         isolation = precursor.find("{*}isolationWindow")
         window = _params(isolation, groups) if isolation is not None else {}
-        lower = _optional_number(window.get("MS:1000828", {}).get("value"))
-        upper = _optional_number(window.get("MS:1000829", {}).get("value"))
+        lower = _optional_number(
+            window.get("MS:1000828", {}).get("value"), allow_sentinel_negative=True
+        )
+        upper = _optional_number(
+            window.get("MS:1000829", {}).get("value"), allow_sentinel_negative=True
+        )
         if lower is not None and upper is not None:
             result.isolation_width = lower + upper
         ions = _params(selected[0][1], groups) if selected else {}
         result.precursor_mz = _optional_number(
-            ions.get("MS:1000744", {}).get("value"), positive=True
+            ions.get("MS:1000744", {}).get("value"), positive=True, allow_sentinel_negative=True
         )
         result.precursor_mz_source = (
             "selected_ion" if result.precursor_mz is not None else "missing"
         )
         if result.precursor_mz is None and result.isolation_width is not None:
             result.precursor_mz = _optional_number(
-                window.get("MS:1000827", {}).get("value"), positive=True
+                window.get("MS:1000827", {}).get("value"),
+                positive=True,
+                allow_sentinel_negative=True,
             )
             if result.precursor_mz is not None:
                 result.precursor_mz_source = "isolation_target"
-        result.precursor_intensity = _optional_number(ions.get("MS:1000042", {}).get("value"))
+        result.precursor_intensity = _optional_number(
+            ions.get("MS:1000042", {}).get("value"), allow_sentinel_negative=True
+        )
         charge = ions.get("MS:1000041", {}).get("value")
         result.precursor_charge = int(charge) if charge not in (None, "") else None
-    if sum_ms2 or (decode and mode is True):
+    if sum_ms2 or decode:
         mz, intensity, has_im_array = _mzml_arrays(element, groups, profile=mode is False)
         if has_im_array and ion_mobility_policy == "collapse":
             mz, intensity = _collapse_duplicate_mz(mz, intensity)
@@ -750,25 +1101,46 @@ def _iter_mzml(
     decode_ms2=False,
     sum_ms2=False,
     ion_mobility_policy="collapse",
+    infer_ms1_representation=False,
 ):
     groups = {}
+    file_mode = None
     index = 0
     root_seen = False
-    im_frame = None
-    deferred_ms2 = []
-    profile_detector = _IMProfileDetector() if ion_mobility_policy == "collapse" else None
+    im_frames = {}
+    deferred_ms2 = {}
+    im_detector = _IMProfileDetector() if ion_mobility_policy == "collapse" else None
+    unlabelled_detector = (
+        _UnlabelledMS1Detector() if (infer_ms1_representation and not assume_centroid) else None
+    )
 
     def emit(item):
-        if profile_detector is None:
-            yield item
-        else:
-            yield from profile_detector.push(item)
+        stream_items = [item]
+        if unlabelled_detector is not None:
+            stream_items = list(unlabelled_detector.push(item))
+        for entry in stream_items:
+            if im_detector is None:
+                yield entry
+            else:
+                yield from im_detector.push(entry)
+
+    def flush_polarity(pol):
+        frame = im_frames.pop(pol, None)
+        if frame is not None:
+            yield from emit(frame.collapse())
+            for ms2_scan in deferred_ms2.pop(pol, ()):
+                yield from emit(ms2_scan)
+
+    def flush_all():
+        for pol in list(im_frames):
+            yield from flush_polarity(pol)
 
     tags = tuple(
         "{*}" + name
         for name in (
             "mzML",
             "indexedmzML",
+            "fileContent",
             "referenceableParamGroup",
             "spectrum",
             "chromatogram",
@@ -793,7 +1165,14 @@ def _iter_mzml(
                     raise ValueError("Expected an mzML document")
                 root_seen = True
             continue
-        if tag == "referenceableParamGroup":
+        if tag == "fileContent":
+            content_params = _params(element, groups)
+            if "MS:1000128" in content_params and "MS:1000127" not in content_params:
+                file_mode = False
+            elif "MS:1000127" in content_params and "MS:1000128" not in content_params:
+                file_mode = True
+            _release(element)
+        elif tag == "referenceableParamGroup":
             groups[element.get("id")] = _params(element, groups)
             _release(element)
         elif tag == "spectrum":
@@ -806,59 +1185,66 @@ def _iter_mzml(
                 index,
                 sum_ms2,
                 ion_mobility_policy,
+                infer_ms1_representation,
+                file_mode,
             )
             index += 1
             _release(element)
             if scan is None:
                 continue
             if isinstance(scan, MS2Scan):
-                if im_frame is None:
+                if not im_frames:
                     yield from emit(scan)
-                elif (
-                    scan.rt is not None
-                    and scan.rt == im_frame.rt
-                    and scan.polarity in {im_frame.polarity, "unknown"}
-                ):
-                    deferred_ms2.append(scan)
                 else:
-                    yield from emit(im_frame.collapse())
-                    im_frame = None
-                    if deferred_ms2:
-                        for ms2_scan in deferred_ms2:
-                            yield from emit(ms2_scan)
-                        deferred_ms2.clear()
-                    yield from emit(scan)
+                    # Defer MS2 belonging to an active same-polarity IM frame
+                    # (exact RT, matching precursor_ref, or tiny drift jitter <= 0.05s)
+                    # without flushing opposite-polarity active frames.
+                    target_pol = None
+                    if scan.polarity in im_frames:
+                        target_pol = scan.polarity
+                    elif scan.polarity == "unknown" and len(im_frames) == 1:
+                        target_pol = next(iter(im_frames))
+                    frame = im_frames.get(target_pol) if target_pol is not None else None
+                    if frame is not None and (
+                        (scan.precursor_ref and scan.precursor_ref in frame.native_ids)
+                        or (
+                            scan.rt is not None
+                            and (
+                                scan.rt == frame.rt
+                                or (0.0 <= scan.rt - frame.rt <= 0.05)
+                            )
+                        )
+                    ):
+                        deferred_ms2.setdefault(target_pol, []).append(scan)
+                    else:
+                        if target_pol is not None:
+                            yield from flush_polarity(target_pol)
+                        yield from emit(scan)
             elif scan.ion_mobility_scans > 0:
                 if scan.rt is not None and (not math.isfinite(scan.rt) or scan.rt < 0):
                     raise ValueError(f"Invalid retention time in scan {scan.native_id}")
-                if im_frame is not None and im_frame.matches(scan):
-                    im_frame.add(scan)
+                frame = im_frames.get(scan.polarity)
+                if frame is not None and frame.matches(scan):
+                    frame.add(scan)
                 else:
-                    if im_frame is not None:
-                        yield from emit(im_frame.collapse())
-                        if deferred_ms2:
-                            for ms2_scan in deferred_ms2:
-                                yield from emit(ms2_scan)
-                            deferred_ms2.clear()
-                    im_frame = _IMFrameBuffer(scan)
+                    if frame is not None:
+                        yield from flush_polarity(scan.polarity)
+                    im_frames[scan.polarity] = _IMFrameBuffer(scan)
             else:
-                if im_frame is not None:
-                    yield from emit(im_frame.collapse())
-                    im_frame = None
-                    if deferred_ms2:
-                        for ms2_scan in deferred_ms2:
-                            yield from emit(ms2_scan)
-                        deferred_ms2.clear()
+                if scan.polarity in im_frames:
+                    yield from flush_polarity(scan.polarity)
                 yield from emit(scan)
         elif tag in {"chromatogram", "offset", "index"}:
             _release(element)
-    if im_frame is not None:
-        yield from emit(im_frame.collapse())
-        if deferred_ms2:
-            for ms2_scan in deferred_ms2:
-                yield from emit(ms2_scan)
-    if profile_detector is not None:
-        yield from profile_detector.flush()
+    yield from flush_all()
+    if unlabelled_detector is not None:
+        for entry in unlabelled_detector.flush():
+            if im_detector is None:
+                yield entry
+            else:
+                yield from im_detector.push(entry)
+    if im_detector is not None:
+        yield from im_detector.flush()
     if not root_seen:
         raise ValueError("Expected an mzML document")
 
@@ -886,20 +1272,27 @@ def _mzxml_scan(
     index=-1,
     precursors=(),
     sum_ms2=False,
+    infer_ms1_representation=False,
 ):
-    level = int(attrs["msLevel"])
+    raw_level = attrs["msLevel"]
+    if raw_level == "":
+        return None
+    level = int(raw_level)
     if level == 2 and include_ms2:
-        return _mzxml_ms2(attrs, peaks, precursors, global_centroid, decode_ms2, index, sum_ms2)
+        do_decode = decode_ms2() if callable(decode_ms2) else bool(decode_ms2)
+        do_sum = sum_ms2() if callable(sum_ms2) else bool(sum_ms2)
+        return _mzxml_ms2(attrs, peaks, precursors, global_centroid, do_decode, index, do_sum)
     if level != 1:
         return None
     native_id = attrs.get("num", "")
     flag = attrs.get("centroided", global_centroid)
     if flag not in (None, "0", "1", "true", "false"):
         raise ValueError(f"Invalid centroided value: {flag}")
-    _centroid(None if flag is None else flag in {"1", "true"}, assume_centroid, native_id)
+    inferred = flag is None and infer_ms1_representation and not assume_centroid
+    _centroid(None if flag is None else flag in {"1", "true"}, assume_centroid or inferred, native_id)
     rt = _duration(attrs.get("retentionTime", ""))
     profile = flag in {"0", "false"}
-    mz, intensity = _mzxml_arrays(attrs, peaks, profile)
+    mz, intensity = _mzxml_arrays(attrs, peaks, profile or inferred)
     # startMz/endMz describe the acquisition; lowMz/highMz are observed extrema.
     acquired, invalid = _acquisition_range(attrs.get("startMz"), attrs.get("endMz"))
     return Scan(
@@ -912,6 +1305,7 @@ def _mzxml_scan(
         index,
         acquired,
         invalid,
+        inferred_representation=inferred,
     )
 
 
@@ -966,26 +1360,49 @@ def _mzxml_ms2(attrs, peaks, precursors, global_centroid, decode, index, sum_ms2
     )
     if len(precursors) == 1:
         precursor, mass = precursors[0]
-        result.precursor_mz = _optional_number(mass, positive=True)
+        result.precursor_mz = _optional_number(
+            mass, positive=True, allow_sentinel_negative=True
+        )
         result.precursor_mz_source = (
             "selected_ion" if result.precursor_mz is not None else "missing"
         )
-        result.precursor_intensity = _optional_number(precursor.get("precursorIntensity"))
+        result.precursor_intensity = _optional_number(
+            precursor.get("precursorIntensity"), allow_sentinel_negative=True
+        )
         result.precursor_ref = precursor.get("precursorScanNum")
-        result.isolation_width = _optional_number(precursor.get("windowWideness"))
+        result.isolation_width = _optional_number(
+            precursor.get("windowWideness"), allow_sentinel_negative=True
+        )
         charge = precursor.get("precursorCharge")
         result.precursor_charge = int(charge) if charge not in (None, "") else None
-    if sum_ms2 or (decode and mode is True):
+    if sum_ms2 or decode:
         mz, intensity = _mzxml_arrays(attrs, peaks, profile=mode is False)
         _ms2_arrays(result, mz, intensity, decode)
     return result
 
 
-def _iter_mzxml(stream, assume_centroid, include_ms2=False, decode_ms2=False, sum_ms2=False):
+def _iter_mzxml(
+    stream,
+    assume_centroid,
+    include_ms2=False,
+    decode_ms2=False,
+    sum_ms2=False,
+    infer_ms1_representation=False,
+):
     stack = []
     index = 0
     global_centroid = None
     root_seen = False
+    unlabelled_detector = (
+        _UnlabelledMS1Detector() if (infer_ms1_representation and not assume_centroid) else None
+    )
+
+    def emit(item):
+        if unlabelled_detector is None:
+            yield item
+        else:
+            yield from unlabelled_detector.push(item)
+
     tags = tuple(
         "{*}" + name
         for name in (
@@ -1040,12 +1457,13 @@ def _iter_mzxml(stream, assume_centroid, include_ms2=False, decode_ms2=False, su
                 stack[-1][2],
                 stack[-1][3],
                 sum_ms2,
+                infer_ms1_representation,
             )
             stack[-1][1] = True
             _release(element)
             # Emit on peaks end, before nested MS2 scans can change document order.
             if scan is not None:
-                yield scan
+                yield from emit(scan)
         elif tag == "scan":
             attrs, emitted, scan_index, precursors = stack.pop()
             if not emitted:
@@ -1059,17 +1477,22 @@ def _iter_mzxml(stream, assume_centroid, include_ms2=False, decode_ms2=False, su
                     scan_index,
                     precursors,
                     sum_ms2,
+                    infer_ms1_representation,
                 )
                 if scan is not None:
-                    yield scan
+                    yield from emit(scan)
             _release(element)
         elif tag in {"offset", "index"}:
             _release(element)
+    if unlabelled_detector is not None:
+        yield from unlabelled_detector.flush()
     if not root_seen:
         raise ValueError("Expected an mzXML document")
 
 
-def iter_ms1(path, *, assume_centroid=False, ion_mobility_policy="collapse"):
+def iter_ms1(
+    path, *, assume_centroid=False, ion_mobility_policy="collapse", infer_ms1_representation=False
+):
     """Yield normalized MS1 scans in acquisition order, times in seconds.
 
     Explicit profile spectra retain their samples for mass detection.
@@ -1081,6 +1504,7 @@ def iter_ms1(path, *, assume_centroid=False, ion_mobility_policy="collapse"):
         assume_centroid=assume_centroid,
         include_ms2=False,
         ion_mobility_policy=ion_mobility_policy,
+        infer_ms1_representation=infer_ms1_representation,
     )
 
 
@@ -1092,6 +1516,7 @@ def iter_scans(
     decode_ms2=False,
     sum_ms2=False,
     ion_mobility_policy="collapse",
+    infer_ms1_representation=False,
 ):
     """Yield MS1 arrays and MS2 metadata in acquisition order.
 
@@ -1112,9 +1537,17 @@ def iter_scans(
                     decode_ms2,
                     sum_ms2,
                     ion_mobility_policy,
+                    infer_ms1_representation,
                 )
                 if kind == "mzml"
-                else _iter_mzxml(stream, assume_centroid, include_ms2, decode_ms2, sum_ms2)
+                else _iter_mzxml(
+                    stream,
+                    assume_centroid,
+                    include_ms2,
+                    decode_ms2,
+                    sum_ms2,
+                    infer_ms1_representation,
+                )
             )
             for scan in scans:
                 if scan.rt is not None and (not math.isfinite(scan.rt) or scan.rt < 0):

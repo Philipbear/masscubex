@@ -149,7 +149,7 @@ def reference_grouping(features, records, config, monkeypatch):
 
 @pytest.mark.parametrize("polarity,base_id,partner_id", [("positive", 1, 2), ("negative", 5, 8)])
 @pytest.mark.parametrize(
-    "case", ["pair", "strong_partner", "isotope", "child_isotope", "fragment", "bad_shape", "short"]
+    "case", ["pair", "strong_partner", "isotope", "child_isotope", "fragment", "bad_shape"]
 )
 def test_grouping_assignments_match_upstream(polarity, base_id, partner_id, case, monkeypatch):
     ions = catalog()
@@ -271,11 +271,13 @@ def test_only_best_ms2_supplies_fragments_and_water_losses_are_ion_forms():
     assert features[3].group_id != features[0].group_id
 
 
-def test_upstream_later_isf_assignment_replaces_prior_link(monkeypatch):
+def test_later_isf_below_parent_replaces_prior_link_and_higher_mz_isf_rejected():
     ions = catalog()
-    y = np.array([1, 3, 8, 12, 8, 3, 1])
-    parent, sodium = ions[1].mz(300), ions[2].mz(300)
-    features = [feature(parent, y=y * 10), feature(sodium, y=y)]
+    y = np.array([1, 3, 8, 12, 8, 3, 1], dtype=float)
+    parent = ions[1].mz(300)
+    water_loss = ions[22].mz(300)  # < parent.mz (valid fragment m/z)
+    sodium = ions[2].mz(300)  # > parent.mz (must NOT become an ISF!)
+    features = [feature(parent, y=y * 10), feature(water_loss, y=y), feature(sodium, y=y)]
     record = MS2Scan(
         3.0,
         "scan=1",
@@ -286,22 +288,23 @@ def test_upstream_later_isf_assignment_replaces_prior_link(monkeypatch):
         100,
         1,
         precursor_count=1,
-        mz=np.array([sodium]),
-        intensity=np.array([100.0]),
+        mz=np.array([water_loss, sodium]),
+        intensity=np.array([100.0, 100.0]),
     )
     associate_ms2(features, [record], Config(), {})
-    config = Config(adduct_ids=(1, 2))
-    expected = reference_grouping(features, [record], config, monkeypatch)
+    config = Config(adduct_ids=(1, 2, 22))
     stats = run_grouping(features, [record], config)
-    assert features[1].adduct == expected[1].adduct_type == "[M+H]+"
-    assert features[1].is_in_source_fragment == expected[1].is_in_source_fragment is True
-    assert stats["isf_relations"] == 1 and stats["adduct_relations"] == 0
-    assert len(features[0].ion_relations) == len(features[1].ion_relations) == 1
+    # Valid lower-m/z MS2 fragment overrides neutral-loss link and becomes ISF.
+    assert features[1].adduct == "[M+H]+" and features[1].is_in_source_fragment is True
+    # Higher-m/z [M+Na]+ is NEVER misclassified as an in-source fragment of [M+H]+.
+    assert features[2].adduct == "[M+Na]+" and features[2].is_in_source_fragment is False
+    assert stats["isf_relations"] == 1 and stats["adduct_relations"] == 1
+    assert stats["neutral_loss_relations"] == 0
 
 
-def test_correlation_retains_upstream_sparse_and_constant_rules():
+def test_correlation_requires_three_shared_scans_and_rejects_constant_vectors():
     a = np.column_stack(([1.0, 2.0], [0.0, 1.0]))
-    assert trace_correlation(a, a)[1] == 1
+    assert np.isnan(trace_correlation(a, a)[1])
     constant = np.column_stack((np.ones(5), np.arange(5.0)))
     assert np.isnan(trace_correlation(constant, constant)[1])
 

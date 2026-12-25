@@ -21,7 +21,8 @@ def test_tsv_and_provenance(sample_file, tmp_path):
         (row,) = csv.DictReader(stream, delimiter="\t")
     assert row["mz"] == "100.12346"
     assert float(row["peak_height"]) == 100
-    assert {"scan_count", "peak_area", "ion_relations"}.isdisjoint(row)
+    assert int(row["scan_count"]) == 9
+    assert {"peak_area", "ion_relations"}.isdisjoint(row)
     metadata = json.loads(Path(str(output) + ".json").read_text())
     assert metadata["config"]["noise_mode"] == "adaptive"
     assert metadata["retained_centroids"] == 9

@@ -9,7 +9,7 @@ from numba import njit
 
 from .config import Config
 from .array_validation import normalized_arrays
-from .noise_regions import estimate_bins
+from .noise_regions import estimate_bins, estimate_robust_bins
 
 
 @njit(cache=True, inline="always")
@@ -296,6 +296,16 @@ def estimate_noise(mz, intensity, config: Config | None = None):
         raise ValueError(
             "Consistency noise requires neighboring scans; use process_file/extract CLI"
         )
+    if config.noise_estimator == "robust":
+        return estimate_robust_bins(
+            mz,
+            intensity,
+            float(config.noise_window_da),
+            float(config.noise_fraction),
+            config.noise_min_neighbors,
+            float(config.min_intensity),
+            float(config.noise_sigma),
+        )
     if config.noise_layout == "bins":
         return estimate_bins(
             mz,
@@ -307,6 +317,7 @@ def estimate_noise(mz, intensity, config: Config | None = None):
             config.noise_estimator == "clipped",
             config.noise_iterations,
             float(config.noise_clip_sigma),
+            float(config.noise_sigma),
         )
     if config.noise_estimator == "low_tail":
         return _estimate_low_tail(
