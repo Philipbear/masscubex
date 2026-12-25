@@ -21,7 +21,7 @@ from .ms2 import MS2Assignment, apply_ms2_assignments, ineligible_reason
 from .readers import iter_ms1
 from .tuning import config_for
 from .mass_tolerance import mass_radius
-from .noise_regions import regional_thresholds
+from .noise_regions import profile_baseline_bins, regional_thresholds
 
 
 @njit(cache=True, nogil=True)
@@ -235,12 +235,14 @@ def seed_ms2_features(
                 effective = config_for(scan.polarity, config, configs)
                 raw_mz, raw_y = scan.mz, scan.intensity
                 if not scan.centroided and any(measurements[i].refine for i in query_ids):
-                    zeros = np.zeros(len(raw_mz))
+                    base_raw = profile_baseline_bins(
+                        raw_mz, raw_y, float(effective.noise_window_da)
+                    )
                     raw_mz, raw_y, _ = centroid_profile(
                         raw_mz,
                         raw_y,
-                        zeros,
-                        zeros,
+                        base_raw,
+                        base_raw,
                         config.profile_min_points,
                         float(config.profile_gap_factor),
                     )

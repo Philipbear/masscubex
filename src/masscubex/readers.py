@@ -503,11 +503,12 @@ class _IMProfileDetector:
         "frames_seen",
         "frames_with_hit",
         "total_hits",
+        "ms1_buffered",
         "buffered_bytes",
         "buffer",
     )
 
-    def __init__(self, max_frames=16, max_bytes=8 * 1024 * 1024):
+    def __init__(self, max_frames=16, max_bytes=16 * 1024 * 1024):
         self.max_frames = max_frames
         self.max_bytes = max_bytes
         self.decided = False
@@ -515,6 +516,7 @@ class _IMProfileDetector:
         self.frames_seen = 0
         self.frames_with_hit = 0
         self.total_hits = 0
+        self.ms1_buffered = 0
         self.buffered_bytes = 0
         self.buffer = []
 
@@ -545,16 +547,21 @@ class _IMProfileDetector:
                 self.total_hits += hits
                 if hits > 0:
                     self.frames_with_hit += 1
+            self.ms1_buffered += 1
             self.buffered_bytes += item.mz.nbytes + item.intensity.nbytes
             self.buffer.append(item)
             if self.total_hits >= 8 and self.frames_with_hit >= 3:
                 self.inferred_profile = True
                 self.decided = True
                 yield from self._drain()
+            elif self.frames_seen == 0 and len(self.buffer) >= 64:
+                # Solvent-delay empty scans carry no shoulder evidence; flush
+                # them to bound memory without locking the decision prematurely.
+                yield from self._drain()
             elif (
                 self.frames_seen >= self.max_frames
                 or self.buffered_bytes >= self.max_bytes
-                or len(self.buffer) >= 128
+                or (self.frames_seen > 0 and self.ms1_buffered >= 128)
             ):
                 # Evaluate accumulated evidence when hitting buffer limits; never
                 # force False on large timsTOF frames that exceed max_bytes in 1-2 frames.
@@ -566,7 +573,9 @@ class _IMProfileDetector:
             if item.mz is not None:
                 self.buffered_bytes += item.mz.nbytes + item.intensity.nbytes
             self.buffer.append(item)
-            if self.buffered_bytes >= self.max_bytes or len(self.buffer) >= 256:
+            if self.frames_seen == 0 and len(self.buffer) >= 64:
+                yield from self._drain()
+            elif self.buffered_bytes >= self.max_bytes or len(self.buffer) >= 8192:
                 self.inferred_profile = self._decide()
                 self.decided = True
                 yield from self._drain()
@@ -576,6 +585,7 @@ class _IMProfileDetector:
     def _drain(self):
         items = self.buffer
         self.buffer = []
+        self.ms1_buffered = 0
         self.buffered_bytes = 0
         for item in items:
             yield self._apply(item)
@@ -602,11 +612,12 @@ class _UnlabelledMS1Detector:
         "frames_seen",
         "frames_with_hit",
         "total_hits",
+        "ms1_buffered",
         "buffered_bytes",
         "buffer",
     )
 
-    def __init__(self, max_frames=16, max_bytes=8 * 1024 * 1024):
+    def __init__(self, max_frames=16, max_bytes=16 * 1024 * 1024):
         self.max_frames = max_frames
         self.max_bytes = max_bytes
         self.decided = False
@@ -614,6 +625,7 @@ class _UnlabelledMS1Detector:
         self.frames_seen = 0
         self.frames_with_hit = 0
         self.total_hits = 0
+        self.ms1_buffered = 0
         self.buffered_bytes = 0
         self.buffer = []
 
@@ -647,16 +659,21 @@ class _UnlabelledMS1Detector:
                 self.total_hits += hits
                 if hits > 0:
                     self.frames_with_hit += 1
+            self.ms1_buffered += 1
             self.buffered_bytes += item.mz.nbytes + item.intensity.nbytes
             self.buffer.append(item)
             if self.total_hits >= 8 and self.frames_with_hit >= 2:
                 self.inferred_profile = True
                 self.decided = True
                 yield from self._drain()
+            elif self.frames_seen == 0 and len(self.buffer) >= 64:
+                # Empty solvent-delay scans carry no profile/centroid evidence;
+                # flush them to bound memory without locking the decision.
+                yield from self._drain()
             elif (
                 self.frames_seen >= self.max_frames
                 or self.buffered_bytes >= self.max_bytes
-                or len(self.buffer) >= 128
+                or (self.frames_seen > 0 and self.ms1_buffered >= 128)
             ):
                 self.inferred_profile = self._decide()
                 self.decided = True
@@ -666,7 +683,9 @@ class _UnlabelledMS1Detector:
             if item.mz is not None:
                 self.buffered_bytes += item.mz.nbytes + item.intensity.nbytes
             self.buffer.append(item)
-            if self.buffered_bytes >= self.max_bytes or len(self.buffer) >= 256:
+            if self.frames_seen == 0 and len(self.buffer) >= 64:
+                yield from self._drain()
+            elif self.buffered_bytes >= self.max_bytes or len(self.buffer) >= 8192:
                 self.inferred_profile = self._decide()
                 self.decided = True
                 yield from self._drain()
@@ -676,6 +695,7 @@ class _UnlabelledMS1Detector:
     def _drain(self):
         items = self.buffer
         self.buffer = []
+        self.ms1_buffered = 0
         self.buffered_bytes = 0
         for item in items:
             yield self._apply(item)
@@ -703,9 +723,11 @@ class _IMFrameBuffer:
 
     __slots__ = (
         "rt",
+        "max_rt",
         "polarity",
         "native_id",
         "native_ids",
+        "native_id_set",
         "centroided",
         "inferred_representation",
         "spectrum_index",
@@ -720,9 +742,11 @@ class _IMFrameBuffer:
 
     def __init__(self, scan):
         self.rt = scan.rt
+        self.max_rt = scan.rt
         self.polarity = scan.polarity
         self.native_id = scan.native_id
         self.native_ids = [scan.native_id] if scan.native_id else []
+        self.native_id_set = {scan.native_id} if scan.native_id else set()
         self.centroided = scan.centroided
         self.inferred_representation = scan.inferred_representation
         self.spectrum_index = scan.spectrum_index
@@ -760,6 +784,9 @@ class _IMFrameBuffer:
             )
         if scan.native_id:
             self.native_ids.append(scan.native_id)
+            self.native_id_set.add(scan.native_id)
+        if scan.rt > self.max_rt:
+            self.max_rt = scan.rt
         self.inferred_representation |= scan.inferred_representation
         self.has_im_array |= scan.ion_mobility_array_collapsed
         self.invalid_acquisition_range |= scan.invalid_acquisition_range
@@ -1206,12 +1233,18 @@ def _iter_mzml(
                         target_pol = next(iter(im_frames))
                     frame = im_frames.get(target_pol) if target_pol is not None else None
                     if frame is not None and (
-                        (scan.precursor_ref and scan.precursor_ref in frame.native_ids)
+                        (scan.precursor_ref and scan.precursor_ref in frame.native_id_set)
                         or (
                             scan.rt is not None
                             and (
                                 scan.rt == frame.rt
-                                or (0.0 <= scan.rt - frame.rt <= 0.05)
+                                or (0.0 <= scan.rt - frame.max_rt <= 0.05)
+                                or (
+                                    frame.first_drift_seconds is not None
+                                    and 0.0
+                                    <= scan.rt - (frame.rt - frame.first_drift_seconds)
+                                    <= 0.25
+                                )
                             )
                         )
                     ):

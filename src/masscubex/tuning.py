@@ -19,6 +19,7 @@ from .calibration import measure_representative, reference_measurements
 from .config import Config, TUNABLE_FIELDS
 from .features import TraceTracker
 from .mass_tolerance import MassRegion, calibration_edges
+from .noise_regions import profile_baseline_bins
 from .pilot_sampling import AcquisitionRange, discover_ranges, strongest_per_region
 from .readers import MS2Scan, iter_scans
 from .upstream_adapter import merge_centroids
@@ -232,7 +233,9 @@ def derive_settings(peaks, intervals, ms2, config, polarity, *, mass_range=None)
             mz_tolerance_ppm=ppm,
             gapfill_mz_tolerance_da=da,
             gapfill_mz_tolerance_ppm=ppm,
-            max_gap_seconds=min(10.0, max(3.0 * cycle_high, 0.5 * typical)),
+            max_gap_seconds=min(
+                max(10.0, 2.0 * cycle_high), max(3.0 * cycle_high, 0.5 * typical)
+            ),
             precursor_max_age_seconds=cycle_high * 2,
             gapfill_max_gap_seconds=cycle_high * (config.max_gap_scans + 1) * 1.25,
             ms2_rt_tolerance=max(cycle_high, 0.15 * typical),
@@ -526,9 +529,9 @@ def calibrate_file(source, config, *, scan_source=None):
             if not scan.centroided:
                 if config.profile_mode == "reject":
                     raise ValueError("Profile MS1 spectrum; profile_mode is 'reject'")
-                zeros = np.zeros(len(mz))
+                base_raw = profile_baseline_bins(mz, y, float(config.noise_window_da))
                 mz, y, _ = centroid_profile(
-                    mz, y, zeros, zeros, config.profile_min_points, float(config.profile_gap_factor)
+                    mz, y, base_raw, base_raw, config.profile_min_points, float(config.profile_gap_factor)
                 )
             elif scan.ion_mobility_scans > 1 and config.centroid_mz_tolerance_da > 0:
                 # Merge sub-mDa drift-scan centroid jitter before competing_peaks check.

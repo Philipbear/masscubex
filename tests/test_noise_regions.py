@@ -21,14 +21,16 @@ def test_one_threshold_per_half_open_bin_including_boundary_and_zero_padding():
     for a, b, background in ((0, 6, np.arange(1, 6)), (6, 13, np.arange(11, 16))):
         np.testing.assert_allclose(mean[a:b], background.mean())
         np.testing.assert_allclose(sd[a:b], background.std(ddof=0))
-        np.testing.assert_allclose(threshold[a:b], background.mean() + 3 * background.std(ddof=0))
+        np.testing.assert_allclose(
+            threshold[a:b], background.mean() + Config().noise_sigma * background.std(ddof=0)
+        )
     assert threshold[-1] == 0  # One positive sample is insufficient; no neighboring-bin borrowing.
     targets = np.array([250, 199, 99.999, 100, 110, 0], dtype=float)
     queried = regional_thresholds(mz, intensity, targets, Config())
     np.testing.assert_allclose(queried, threshold[[13, 6, 0, 6, 6, 0]])
 
 
-@pytest.mark.parametrize("estimator", ["low_tail", "clipped"])
+@pytest.mark.parametrize("estimator", ["robust", "low_tail", "clipped"])
 def test_query_noise_agrees_with_full_spectrum_bins_and_explicit_floor(estimator):
     rng = np.random.default_rng(109)
     mz = np.sort(rng.uniform(20, 500, 1000))

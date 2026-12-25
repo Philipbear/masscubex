@@ -17,7 +17,8 @@ correlation (default `>= 0.85`; `>= 0.88` for `z > 1`):
   `M+1` is weak/absent or `M+2`/`M+4` exceeds `M+0`, keeping `M+0` at the true
   monoisotopic root and selecting a unique best node per integer step.
 - Rejects `+H2` (`+2.01565 Da`) non-isotope pairs via tight nuclear mass-defect
-  bounds (`1.9950..2.0045 Da` for `+2`).
+  bounds (`1.9950..2.0070 Da` for `+2`, upper search capped below `2.0110/z`)
+  even under wide Q-TOF tolerances.
 - Requires a genuine fractional `+1/z` edge for `z > 1` components so
   `+2/(z=2)` (`+1.00 Da`) never collides with `z=1` `13C`.
 

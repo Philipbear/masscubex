@@ -469,3 +469,309 @@ def test_empty_ms2_spectrum_does_not_fabricate_seeded_feature(tmp_path):
     meta = json.loads(Path(str(out) + ".json").read_text())
     assert meta["ms2_seeded_features"] == 0
     assert meta["ms2_unassigned_reasons"].get("empty_ms2_spectrum") == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. Adversarial Regression Suite (Review Round Fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_grouping_snapshot_queries_with_filtered_isf_and_multicharge_no_index_error(monkeypatch):
+    import masscubex.grouping as grp
+    from masscubex.readers import MS2Scan
+
+    monkeypatch.setattr(
+        grp,
+        "static_query_index",
+        lambda *a, **kw: (np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32)),
+    )
+    y = np.array([1, 4, 12, 20, 12, 4, 1], dtype=np.float64)
+    # Case 1: z=1 anchor with MS2 containing unfragmented precursor (>= max_frag_mz) before fragment.
+    f0 = _make_feature(300.0, y * 100)
+    f1 = _make_feature(150.0, y * 50)
+    rec = MS2Scan(
+        3.0,
+        "scan=1",
+        0,
+        1,
+        "positive",
+        precursor_mz=300.0,
+        precursor_count=1,
+        mz=np.array([300.0, 150.0]),
+        intensity=np.array([100.0, 80.0]),
+    )
+    f0._ms2_records = (0,)
+    f0.best_ms2_spectrum_index = 0
+    stats = _group([f0, f1], [rec], config=Config(adduct_ids=(1, 2)))
+    assert stats["isf_relations"] == 1
+    assert f1.is_in_source_fragment is True and f1.group_id == f0.group_id
+
+    # Case 2: confirmed z=2 anchor with ISF when static_query_index overflows.
+    g0 = _make_feature(266.0817, y * 500)
+    g1 = _make_feature(266.0817 + 0.50168, y * 150)
+    g2 = _make_feature(150.0, y * 80)
+    rec2 = MS2Scan(
+        3.0,
+        "scan=2",
+        0,
+        2,
+        "positive",
+        precursor_mz=266.0817,
+        precursor_count=1,
+        mz=np.array([266.0817, 150.0]),
+        intensity=np.array([100.0, 80.0]),
+    )
+    g0._ms2_records = (0,)
+    g0.best_ms2_spectrum_index = 0
+    stats2 = _group([g0, g1, g2], [rec2], config=Config(adduct_ids=(1, 2)))
+    assert stats2["isf_relations"] == 1
+    assert g2.is_in_source_fragment is True and g2.charge == 1 and g2.adduct == "[M+H]+"
+
+
+def test_grouping_z1_isf_never_steals_confirmed_z2_envelope():
+    from masscubex.readers import MS2Scan
+
+    y = np.array([1, 4, 12, 20, 12, 4, 1], dtype=np.float64)
+    fa = _make_feature(531.1561, y * 5000)
+    fb = _make_feature(266.0817, y * 1000)
+    fb1 = _make_feature(266.0817 + 0.50168, y * 300)
+    rec = MS2Scan(
+        3.0,
+        "scan=1",
+        0,
+        1,
+        "positive",
+        precursor_mz=531.1561,
+        precursor_count=1,
+        mz=np.array([266.0817]),
+        intensity=np.array([100.0]),
+    )
+    fa._ms2_records = (0,)
+    fa.best_ms2_spectrum_index = 0
+    stats = _group([fa, fb, fb1], [rec], config=Config(adduct_ids=(1,)))
+    assert stats["isf_relations"] == 0
+    assert fb.charge == 2 and fb.adduct == "[M+2H]2+" and fb.is_in_source_fragment is False
+    assert fb1.charge == 2 and fb1.adduct == "[M+2H]2+" and fb1.group_id == fb.group_id != fa.group_id
+
+
+def test_dag_h2_rejected_even_under_wide_qtof_tolerance():
+    y = np.array([1, 4, 12, 20, 12, 4, 1], dtype=np.float64)
+    f_unsat = _make_feature(758.5694, y * 1000)
+    f_unsat_m1 = _make_feature(758.5694 + 1.003355, y * 450)
+    f_sat = _make_feature(758.5694 + 2.01565, y * 1200)
+    cfg = Config(
+        adduct_ids=(1,),
+        mz_tolerance_ppm=15.0,
+        mz_tolerance_da=0.005,
+        group_mz_tolerance_ppm=15.0,
+        group_mz_tolerance_da=0.005,
+    )
+    stats = {}
+    with GroupingSpectra(dtype="float64") as sp:
+        for i in range(len(y)):
+            sp.append(
+                float(i),
+                "positive",
+                np.array([f_unsat.mz, f_unsat_m1.mz, f_sat.mz]),
+                np.array([1000 * y[i], 450 * y[i], 1200 * y[i]]),
+            )
+        group_ions(
+            [f_unsat, f_unsat_m1, f_sat], [], cfg, stats, configs={"positive": cfg}, spectra=sp
+        )
+    # Neither direct +2 nor chained M+0 -> M+1 -> (+H2) may misgroup PC 34:1 as M+2 of PC 34:2!
+    assert stats["isotope_relations"] == 1
+    assert f_unsat.group_id == f_unsat_m1.group_id != f_sat.group_id
+    assert [f_unsat.isotope_state, f_unsat_m1.isotope_state, f_sat.isotope_state] == [
+        "M+0",
+        "M+1",
+        "M+0",
+    ]
+
+
+def test_dag_topological_step_dp_blocks_orphan_children_from_losing_node():
+    y = np.array([1, 4, 12, 20, 12, 4, 1], dtype=np.float64)
+    y_noisy = np.array([1, 2, 14, 19, 10, 6, 1], dtype=np.float64)
+    m0 = 300.0
+    m1 = m0 + 1.003355
+    m2_bad = m0 + 1.9950
+    m2_good = m0 + 2.006710
+    # Reachable ONLY via +1 from m2_bad (+0.9965); unreachable from m1 (+1.9881) or m2_good (+0.9848).
+    m3_from_bad = m2_bad + 0.9965
+    feats = [
+        _make_feature(m0, y * 1000),
+        _make_feature(m1, y * 400),
+        _make_feature(m2_bad, y_noisy * 50),
+        _make_feature(m2_good, y * 150),
+        _make_feature(m3_from_bad, y_noisy * 20),
+    ]
+    cfg = Config(
+        adduct_ids=(1,),
+        mz_tolerance_da=0.004,
+        group_mz_tolerance_da=0.004,
+        group_eic_mz_tolerance_da=0.004,
+    )
+    _group(feats, config=cfg)
+    assert feats[0].isotope_state == "M+0"
+    assert feats[1].isotope_state == "M+1" and feats[1].group_id == feats[0].group_id
+    assert feats[3].isotope_state == "M+2" and feats[3].group_id == feats[0].group_id
+    # Losing M+2 candidate and its child MUST NOT leak into group 1.
+    assert feats[2].group_id != feats[0].group_id
+    assert feats[4].group_id != feats[0].group_id
+
+
+def test_robust_noise_no_orbitrap_cliff_rejects_medium_noise_and_honors_sigma():
+    rng = np.random.default_rng(42)
+    # 1. Rich Orbitrap scans at 140..220 pts/100Da stay consistently in sparse mode (no cliff).
+    med_thrs = []
+    for density in (100, 140, 160, 200, 220):
+        mz = np.sort(rng.uniform(100.0, 900.0, density * 8))
+        y = 10.0 ** rng.uniform(3.5, 7.5, len(mz))
+        _, _, thr = estimate_noise(mz, y, Config())
+        assert np.mean(y > thr) > 0.80
+        med_thrs.append(float(np.median(thr)))
+    assert max(med_thrs) / min(med_thrs) < 3.0
+
+    # 2. Medium-density pure shot-noise carpet (130 pts/100Da) is strongly rejected.
+    mz_n = np.sort(rng.uniform(100.0, 900.0, 1040))
+    y_n = rng.lognormal(3.5, 0.4, len(mz_n))
+    _, _, thr_n = estimate_noise(mz_n, y_n, Config())
+    assert np.mean(y_n > thr_n) < 0.15
+
+    # 3. User-configured noise_sigma > 3.0 is honored on sparse scans.
+    mz_s = np.sort(rng.uniform(100.0, 900.0, 800))
+    y_s = 10.0 ** rng.uniform(3.5, 7.5, len(mz_s))
+    _, _, t3 = estimate_noise(mz_s, y_s, Config(noise_sigma=3.0))
+    _, _, t8 = estimate_noise(mz_s, y_s, Config(noise_sigma=8.0))
+    assert float(np.median(t8)) > float(np.median(t3)) * 1.4
+
+
+def test_profile_baseline_rejects_single_bin_spike_with_edge_zeros():
+    mz = np.linspace(100.0, 200.0, 2000)
+    y = np.full_like(mz, 50.0)
+    y[:120] = 0.0  # 6% edge zero padding
+    y[1000] = 500.0  # single-bin electronic spike
+    scan = Scan(1.0, mz, y, "positive", centroided=False)
+    cmz, _, _ = preprocess_ms1(scan, Config())
+    assert len(cmz) == 0
+
+
+def test_slow_scan_cycle_tuning_never_caps_max_gap_seconds_below_scan_interval():
+    from masscubex.tuning import Representative, derive_settings
+
+    reps = [
+        Representative(200.0 + i * 10, 100.0 + i * 20, 80.0 + i * 20, 120.0 + i * 20, 1e5, 30.0, 40.0, 0.0005, 2.0, 5, 0.95)
+        for i in range(25)
+    ]
+    tuned_cfg, info = derive_settings(reps, [12.0] * 100, [], Config(), "positive")
+    assert info["status"] == "tuned"
+    assert tuned_cfg.max_gap_seconds >= 12.0 * 2.0
+
+
+def test_merge_refined_deduplicates_non_peak_bounds_ms2_seeds(tmp_path):
+    spectra = []
+    idx = 1
+    peak_mzs = [150.0 + 15.0 * k for k in range(25)]
+    for s in range(30):
+        rt = float(s)
+        mzs, ys = [], []
+        for k, pm in enumerate(peak_mzs):
+            val = 10000.0 * np.exp(-0.5 * ((rt - (5.0 + 0.7 * k)) / 1.5) ** 2)
+            if val > 50.0:
+                mzs.append(pm)
+                ys.append(val)
+        spectra.append(mzml_spectrum(idx, rt, mzs, ys))
+        idx += 1
+    for j in range(10):
+        spectra.append(
+            mzml_spectrum(
+                idx,
+                10.0 + 0.05 * j,
+                [200.0, 300.0],
+                [500.0, 400.0],
+                level=2,
+                precursor=precursor_mzml(777.777, width=1.0),
+            )
+        )
+        idx += 1
+    src = write_mzml(tmp_path / "pasef_dup.mzML", spectra)
+    out = tmp_path / "out.parquet"
+    process_file(src, out, config=Config(auto_tune=True, noise_mode="none"))
+    meta = json.loads(Path(str(out) + ".json").read_text())
+    assert meta["parameter_tuning"]["polarities"]["positive"]["status"] == "tuned"
+    assert meta["ms2_seeded_features"] == 1
+    assert meta["ms2_seeded_scans"] == 10
+
+
+def test_im_frame_buffer_and_profile_detector_survive_interleaved_ms2_and_empty_delay(tmp_path):
+    # 1. IM frame with 100ms drift span and interleaved MS2 at +80ms stays 1 collapsed frame.
+    def im_ms1(scan_num, rt_s, drift_ms, mzs, ys):
+        m_b64 = base64.b64encode(np.asarray(mzs, dtype="<f8").tobytes()).decode()
+        y_b64 = base64.b64encode(np.asarray(ys, dtype="<f8").tobytes()).decode()
+        return (
+            f'<spectrum index="{scan_num-1}" id="scan={scan_num}" defaultArrayLength="{len(mzs)}">'
+            '<cvParam accession="MS:1000511" value="1"/>'
+            '<cvParam accession="MS:1000130" value=""/>'
+            '<cvParam accession="MS:1000127" value=""/>'
+            '<scanList count="1"><scan>'
+            f'<cvParam accession="MS:1000016" value="{rt_s}" unitAccession="UO:0000010"/>'
+            f'<cvParam accession="MS:1002476" value="{drift_ms}" unitAccession="UO:0000028"/>'
+            '</scan></scanList>'
+            '<binaryDataArrayList count="2">'
+            f'<binaryDataArray encodedLength="{len(m_b64)}"><cvParam accession="MS:1000523"/><cvParam accession="MS:1000576"/><cvParam accession="MS:1000514"/><binary>{m_b64}</binary></binaryDataArray>'
+            f'<binaryDataArray encodedLength="{len(y_b64)}"><cvParam accession="MS:1000523"/><cvParam accession="MS:1000576"/><cvParam accession="MS:1000515"/><binary>{y_b64}</binary></binaryDataArray>'
+            '</binaryDataArrayList></spectrum>'
+        )
+
+    im_specs = [
+        im_ms1(1, 10.010, 10.0, [200.0], [100.0]),
+        im_ms1(2, 10.050, 50.0, [200.0], [200.0]),
+        mzml_spectrum(3, 10.080, [100.0], [50.0], level=2, precursor=precursor_mzml(200.0, ref="")),
+        im_ms1(4, 10.100, 100.0, [200.0], [300.0]),
+    ]
+    im_src = write_mzml(tmp_path / "im_drift_ms2.mzML", im_specs)
+    ms1_out = [s for s in iter_scans(im_src, include_ms2=True) if isinstance(s, Scan)]
+    assert len(ms1_out) == 1 and ms1_out[0].ion_mobility_scans == 3
+
+    # 2. Unlabelled profile file with 130 leading empty solvent-delay scans infers profile.
+    mz_p = np.linspace(199.98, 200.02, 41)
+    y_p = 5000.0 * np.exp(-0.5 * ((mz_p - 200.0) / 0.003) ** 2)
+    specs = [mzml_spectrum(i + 1, float(i), [], [], mode=None) for i in range(130)]
+    specs += [
+        mzml_spectrum(131 + i, float(130 + i), mz_p, y_p * v, mode=None)
+        for i, v in enumerate([0.2, 0.6, 1.0, 0.6, 0.2])
+    ]
+    src2 = write_mzml(tmp_path / "empty_then_prof.mzML", specs)
+    out2 = tmp_path / "etp.parquet"
+    res2 = process_file(src2, out2, config=Config(auto_tune=False, noise_mode="none"))
+    meta2 = json.loads(Path(str(out2) + ".json").read_text())
+    assert res2.features == 1 and meta2["inferred_profile_scans"] >= 5
+
+
+def test_window_cycles_fast_guard_detects_dia_after_saturation():
+    from masscubex.acquisition import _WindowCycles
+
+    cycles = _WindowCycles()
+    # Feed 2,000 non-repeating DDA windows to saturate history, then 3 tiled DIA cycles of 6 windows.
+    for i in range(2000):
+        assert not cycles.add((100.0 + (i % 97) * 3.13, 101.5 + (i % 97) * 3.13))
+    dia_cycle = [(100.0 + 25.0 * k, 125.0 + 25.0 * k) for k in range(6)]
+    detected = False
+    for _ in range(4):
+        for w in dia_cycle:
+            if cycles.add(w):
+                detected = True
+                break
+        if detected:
+            break
+    assert detected
+
+
+def test_valley_split_keeps_dipped_peak_inside_its_own_interval():
+    t = np.arange(16, dtype=np.float64)
+    y = np.array([1, 5, 100, 10, 100, 15, 20, 30, 80, 120, 80, 30, 10, 5, 2, 1], dtype=np.float64)
+    tr = np.column_stack((np.full(len(t), 200.0), y, t, np.zeros(len(t))))
+    fs = list(summarize_trace(tr, Config(min_scans=3, peak_shape_guard=False)))
+    assert len(fs) == 2
+    assert fs[0].rt_end_seconds < fs[1].rt_start_seconds
+    assert fs[0].rt_apex_seconds <= fs[0].rt_end_seconds
+    assert fs[1].rt_start_seconds <= fs[1].rt_apex_seconds

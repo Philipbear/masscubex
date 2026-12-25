@@ -284,7 +284,7 @@ def _discover_isotope_envelopes(
         min_neutral = 450.0 if z == 3 else 200.0 if z == 2 else 0.0
         min_corr = max(0.88, config.group_min_correlation) if z > 1 else iso_corr_z1
         band1_lo, band1_hi = (0.9963, 1.0043) if z == 1 else (0.9980, 1.0045)
-        band2_lo, band2_hi = 1.9950, 2.0045
+        band2_lo, band2_hi = 1.9950, 2.0070
 
         for u in remaining:
             mz_u = masses[u]
@@ -317,9 +317,11 @@ def _discover_isotope_envelopes(
                     dm_err = abs((masses[v] - mz_u) - C13_DELTA / z)
                     edges.append((u, v, 1, r, n_pos, dm_err))
 
-            # Step +2/z (for z>1, only retained if component also contains a fractional +1/z edge)
+            # Step +2/z (for z>1, only retained if component also contains a fractional +1/z edge).
+            # Cap the upper edge at 2.0110/z (nuclear midpoint between 13C2=2.00671 and +H2=2.01565)
+            # so wide-tolerance Q-TOF lipidomics never misgroups saturated/unsaturated +H2 pairs.
             lo2 = mz_u + band2_lo / z - eps
-            hi2 = mz_u + band2_hi / z + eps
+            hi2 = mz_u + min(band2_hi / z + eps, 2.0110 / z)
             j0 = int(np.searchsorted(sorted_masses, lo2))
             j1 = int(np.searchsorted(sorted_masses, hi2, side="right"))
             for idx in range(j0, j1):
@@ -333,7 +335,14 @@ def _discover_isotope_envelopes(
                     continue
                 n_pos, r = eic_corr_pair(u, v)
                 if n_pos >= 3 and math.isfinite(r) and r >= min_corr:
-                    dm_err = abs((masses[v] - mz_u) - (2.0 * C13_DELTA) / z)
+                    dm = masses[v] - mz_u
+                    dm_err = min(
+                        abs(dm - 1.995796 / z),  # 34S
+                        abs(dm - 1.997050 / z),  # 37Cl
+                        abs(dm - 1.997954 / z),  # 81Br
+                        abs(dm - 2.004245 / z),  # 18O
+                        abs(dm - (2.0 * C13_DELTA) / z),  # 13C2
+                    )
                     edges.append((u, v, 2, r, n_pos, dm_err))
 
         if not edges:
@@ -384,43 +393,49 @@ def _discover_isotope_envelopes(
                 if not has_step1:
                     continue
             root = comp[0]
-            # Topological reachability from root (masses strictly increase along edges).
-            # Select at most one best node per integer step k > 0 to avoid duplicate slots.
-            reached_step = {root: 0}
+            # Step-by-step topological DP from root: commit the unique winning
+            # node at step s ONLY after all edges from steps s-1 and s-2 have
+            # been evaluated, so a losing candidate at step s can never spawn
+            # orphan descendants at steps s+1 or s+2.
+            step_node = {0: root}
+            committed_nodes = {root}
             best_for_step = {}  # step -> (rank_tuple, node, corr, n_pos, target_mz)
-            confirmed_nodes = {root}
-            for u in comp:
-                if u not in confirmed_nodes:
-                    continue
-                su = reached_step[u]
-                for v, st, r, n_pos, dm_err in out_adj[u]:
-                    step_v = su + st
-                    rt_diff = abs(apices[v] - apices[u])
-                    rank = (r, -rt_diff, -dm_err, heights[v])
-                    prev = best_for_step.get(step_v)
-                    if prev is None or rank > prev[0]:
-                        target_mz = masses[root] + step_v * (C13_DELTA / z)
-                        best_for_step[step_v] = (rank, v, r, n_pos, target_mz)
-                # Commit the immediate next step(s) so downstream chains only extend
-                # from the winning node at each step.
-                for next_step in (su + 1, su + 2):
-                    if next_step in best_for_step:
-                        win_node = best_for_step[next_step][1]
-                        if win_node not in reached_step:
-                            reached_step[win_node] = next_step
-                            confirmed_nodes.add(win_node)
-            # Finalize unique winning nodes per step (resolve any node appearing at >1 step).
-            chosen = {}
-            for step_k, (rank, node, r, n_pos, target_mz) in sorted(best_for_step.items()):
-                if node == root:
-                    continue
-                prev_choice = chosen.get(node)
-                if prev_choice is None or rank > prev_choice[0]:
-                    chosen[node] = (rank, step_k, r, n_pos, target_mz)
-            members = sorted(
-                [(node, step_k, z, r, n_pos, target_mz) for node, (_, step_k, r, n_pos, target_mz) in chosen.items()],
-                key=lambda item: item[1],
-            )
+            step = 0
+            while True:
+                if step > 0:
+                    cand = best_for_step.get(step)
+                    if cand is not None and cand[1] not in committed_nodes:
+                        step_node[step] = cand[1]
+                        committed_nodes.add(cand[1])
+                u = step_node.get(step)
+                if u is not None:
+                    for v, st, r, n_pos, dm_err in out_adj[u]:
+                        if v in committed_nodes:
+                            continue
+                        step_v = step + st
+                        if step_v == 2 and (masses[v] - masses[root]) > 2.0110 / z:
+                            continue
+                        rt_diff = abs(apices[v] - apices[u])
+                        rank = (r, -rt_diff, -dm_err, heights[v])
+                        prev = best_for_step.get(step_v)
+                        if prev is None or rank > prev[0]:
+                            target_mz = masses[root] + step_v * (C13_DELTA / z)
+                            best_for_step[step_v] = (rank, v, r, n_pos, target_mz)
+                step += 1
+                if step not in best_for_step and (step + 1) not in best_for_step:
+                    break
+            members = [
+                (
+                    step_node[k],
+                    k,
+                    z,
+                    best_for_step[k][2],
+                    best_for_step[k][3],
+                    best_for_step[k][4],
+                )
+                for k in sorted(step_node)
+                if k > 0
+            ]
             if not members:
                 continue
             envelopes[root] = members
@@ -649,13 +664,14 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
         table = tables.get(f.polarity)
         index = indices.get(f.polarity)
         packed = offsets = None
+        use_static = index is not None and not (f.charge and f.charge > 1)
         if f.charge and f.charge > 1:
             # Confirmed multiply-charged anchors do not follow z=1 [M+H]+/[M-H]-
             # adduct/dimer formulas (prevents [M+2H]2+ from claiming [M+H]+ as [2M+H]+).
             neutral = None
             ions = []
         else:
-            if index is not None:
+            if use_static:
                 packed, offsets = anchor_snapshot(*index[:2], assigned_epoch, anchor, index[2])
             neutral = base.neutral_mass(masses[anchor]) if table is None else None
             ions = [
@@ -666,7 +682,7 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
                     None,
                 )
                 for i, rule in enumerate(rules_by_polarity[f.polarity])
-                if index is None or offsets[i] != offsets[i + 1]
+                if not use_static or offsets[i] != offsets[i + 1]
             ]
         best = (
             None
@@ -688,7 +704,7 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
                 for k, mass in enumerate(best.mz)
                 if float(mass) < max_frag_mz
             )
-        if table is not None and index is None and ions:
+        if table is not None and not use_static and ions:
             targets = np.array([ion[2] for ion in ions], dtype=np.float64)
             limits = np.maximum(
                 eff.group_mz_tolerance_da, targets * eff.group_mz_tolerance_ppm * 1e-6
@@ -737,25 +753,34 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
                 eic_queries[qkey] = query
             return query(partner_mz)
 
-        for query_idx, rule, target, product in ions:
+        anchor_charge = f.charge or 1
+        for pos, (query_idx, rule, target, product) in enumerate(ions):
             if target <= 0:
                 continue
-            candidates = (
-                matches(target, anchor, eff, snapshot=True)
-                if offsets is None or (index is not None and query_idx >= index[2])
-                else packed[offsets[query_idx] : offsets[query_idx + 1]]
-            )
+            if use_static:
+                candidates = (
+                    matches(target, anchor, eff, snapshot=True)
+                    if offsets is None or query_idx >= index[2]
+                    else packed[offsets[query_idx] : offsets[query_idx + 1]]
+                )
+            else:
+                candidates = (
+                    matches(target, anchor, eff, snapshot=True)
+                    if offsets is None
+                    else packed[offsets[pos] : offsets[pos + 1]]
+                )
             # Exclude this anchor's own isotope children, isotope children of other roots,
-            # and (for adduct rules) features whose confirmed envelope charge disagrees.
+            # features whose confirmed envelope charge disagrees with the adduct rule, and
+            # (for ISF) fragments with charge > anchor charge (physically impossible).
             candidates = [
                 int(c)
                 for c in candidates
                 if int(c) not in anchor_iso_set
                 and int(c) not in iso_child_root
                 and (
-                    rule is None
-                    or int(c) not in charge_of
-                    or charge_of[int(c)] == abs(rule.charge)
+                    (int(c) not in charge_of or charge_of[int(c)] <= anchor_charge)
+                    if rule is None
+                    else (int(c) not in charge_of or charge_of[int(c)] == abs(rule.charge))
                 )
             ]
             if not candidates:
@@ -804,7 +829,18 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
                     }
                 )
             else:
-                g.adduct = f.adduct
+                if g.charge is not None and g.charge != anchor_charge:
+                    g.adduct = (
+                        base.name
+                        if g.charge == 1
+                        else (
+                            f"[M+{g.charge}H]{g.charge}+"
+                            if f.polarity == "positive"
+                            else f"[M-{g.charge}H]{g.charge}-"
+                        )
+                    )
+                else:
+                    g.adduct = f.adduct
                 g.is_in_source_fragment = True
                 proof.update(
                     relation="in_source_fragment",

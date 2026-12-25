@@ -7,11 +7,11 @@ Output defaults to Parquet; the calculations apply equally to TSV.
 Automatic calibration, profile MS1 centroiding and MS2 seeding/gap filling are
 **on by default**. Disable them individually with `--no-auto-tune`,
 `--profile-mode reject` and `--no-ms2-seeded-features`. Ion grouping remains on.
-Calibration is a
-new MassCubeX implementation. It estimates repeatability and chromatography from
-the file; it does not calibrate absolute mass accuracy against known compounds.
-The MS1 noise default is **fixed 100 Da bins / lowest 10% / minimum 5 / μ + 3σ**.
-Neither the noise settings nor the ion-grouping mass tolerance is auto-tuned.
+Calibration is a native MassCubeX implementation (`POLICY_VERSION = 6`). It
+estimates repeatability, chromatographic timing, trace gap bounds, and ion
+grouping tolerances from the file; it does not calibrate absolute mass accuracy
+against known compounds. The default MS1 noise estimator (`robust`,
+`noise_sigma=3.5`) is never altered by auto-tuning.
 
 ## Broad search, then qualified representatives
 
@@ -21,10 +21,12 @@ An additional streaming pass precedes feature detection. The pilot mass radius i
 MS1 streams have independent trackers. A scan of the other polarity never
 increments a trace's missed-scan count.
 
-The pilot operates on reader-normalized MS1 without the adaptive filter. Profile
-MS1 is centroided using zero baseline/threshold, the configured minimum profile
-support (3 samples) and spacing-gap factor (4). Explicit `--profile-mode reject`
-rejects profile inputs instead. For each scan, track at most the strongest **128 centroids
+The pilot operates on reader-normalized `float64` MS1 without adaptive noise
+filtering. Profile MS1 is centroided using `profile_baseline_bins` continuous-baseline
+protection, the configured minimum profile support (3 samples) and spacing-gap
+factor (4). Collapsed ion-mobility centroid scans merge sub-mDa drift jitter
+before the competing-peaks screen. Explicit `--profile-mode reject` rejects
+profile inputs instead. For each scan, track at most the strongest **128 centroids
 in each m/z region** (`--tuning-peak-limit`), with deterministic mass-order ties.
 The three default regions allow at most 384 centroids per scan. A sparse region
 contributes all its centroids; its unused capacity is not transferred to another
@@ -209,12 +211,14 @@ Default uncalibrated MS1 is ±0.01 Da (0 ppm), and default uncalibrated MS2 is
 remain protected. The wide pilot search does not become the extraction fallback.
 
 The lookup applies to MS1 trace tracking, MS2 association, preceding-MS1
-precursor-intensity lookup, seeded-feature reuse, and raw gap filling. A trace
-looks up its last observed m/z; MS2 and gap-fill queries look up
-precursor m/z. Gap filling inherits the local MS1 pair, with its physical radius
-always capped at the local MS1 radius; narrower overrides are honored. Ion
-adduct/fragment grouping uses upstream defaults: 0.01 Da for matching,
-0.005 Da for partner EICs, and a fixed 3-second RT tolerance.
+precursor-intensity lookup, seeded-feature reuse, raw gap filling, and ion
+grouping. A trace looks up its running intensity-weighted `m/z`; MS2 and
+gap-fill queries look up precursor `m/z`. Gap filling inherits the local MS1
+pair, with its physical radius always capped at the local MS1 radius; narrower
+overrides are honored. Ion grouping inherits calibrated `group_mz_tolerance_ppm`,
+`group_mz_tolerance_da` (`>= 0.002 Da`), `group_eic_mz_tolerance_da`, and
+`group_rt_tolerance`. Verbose per-peak representative lists are omitted from the
+JSON sidecar by default (`--include-tuning-representatives` opts in).
 
 Global scalar settings in each effective config are the **fallback settings**;
 `mass_regions` contains the actual per-region settings. The sidecar records
@@ -237,19 +241,20 @@ with the log-MAD rule above. Let `d` be their median, `c` their 95th percentile,
 
 | Effective setting | Estimate |
 | --- | --- |
+| Physical trace elapsed-time gap limit (`max_gap_seconds`) | `min(max(10.0, 2 × c), max(3 × c, 0.5 × f50))` |
 | Maximum interval integrated during gap fill | `1.25 × c × (max_gap_scans + 1)` |
 | Maximum age of a preceding MS1 used for precursor intensity | `2 × c` |
 | MS2-to-feature boundary extension | `max(c, 0.15 × f50)` |
 | Seed search half-window | `min(tuning_block_seconds, max(3 × c, w90))` |
-| Fixed-window seed-reuse tolerance | `max(d, 0.5 × f10)`; primarily relevant to fallback mode |
+| Fixed-window seed-reuse tolerance | `max(d, 0.5 × f10)` |
+| Ion-grouping RT tolerance (`group_rt_tolerance`) | `min(10.0, max(1.5 × c, 0.25 × f50, 1.5))` |
 
-Feature splitting now follows upstream scan-based defaults: smoothing sigma
-0.6, separation 3 scans, 3% prominence, raw valleys and two passes. Smoothing,
-peak separation and grouping RT tolerance are **not auto-tuned**. Seconds-based
-smoothing/separation overrides are rejected. The same-polarity trace-gap count
-remains **10**: close on the eleventh consecutive missing MS1 scan. Calibration
-does not introduce an elapsed-time trace cutoff. An explicit nonzero
-`--max-gap-seconds` remains available when such a limit is wanted; its default is zero.
+Feature splitting defaults to `smoothing_sigma=0.6`, `peak_distance=3`, 3%
+prominence, interior half-open valley splits, and two passes, with optional
+physical `--smoothing-seconds` and `--peak-distance-seconds` overrides. The
+default same-polarity trace-gap count is **3** (`max_gap_scans=3`), paired with
+the auto-tuned physical `max_gap_seconds` bound above (and explicit
+`--max-gap-seconds` locks it).
 
 When there are fewer than 20 representatives, mass and learned time settings
 retain configured fallbacks. Unknown polarity never supplies learned mass/width
@@ -292,11 +297,14 @@ intervals above `gapfill_max_gap_seconds`. Do not subtract baseline, extrapolate
 to window edges, or interpolate missing intensity for quantification. Store the
 unchanged precursor mass and integration bounds in the table. Original seed time
 and actual mass radius remain internal diagnostics, not redundant table columns.
-Repeated queries merge only when they recover the same
-known polarity, mass within the narrow radius, identical original MS1 apex time
-(within 1 microsecond), and each seed time lies within the other query's bounds
-plus the MS2 time tolerance. The first retained measurement wins. Different
-recovered apices remain separate; no chain of broad time windows can merge them.
+Repeated refined peak-bounds queries merge when they recover the same known
+polarity, mass within the narrow radius, apex time within `max(1e-6, ms2_rt_tolerance)`,
+and each seed time lies within the other query's bounds plus `ms2_rt_tolerance`.
+Repeated refined non-peak queries (`no_ms1_signal`, `no_local_ms1_signal`,
+`no_local_peak`, `single_observation`, `sampling_limit`) likewise deduplicate
+within `ms2` mass tolerance and `ms2_seed_rt_tolerance` so repeated PASEF MS2
+triggers do not emit duplicate rows. The first retained measurement wins.
+`gapfill_status` is exported directly in the Schema v14 feature table.
 
 If a query exceeds 64 centroids in any slice, 100,000 retained mass values or
 10,000 MS1 observations, stop collecting it, keep its MS2 references, and label

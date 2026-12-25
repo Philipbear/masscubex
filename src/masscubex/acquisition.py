@@ -143,7 +143,8 @@ class _WindowCycles:
         self.current = []
         self.invalid = False
         self.cycles = deque(maxlen=3)
-        self.recent = deque(maxlen=1536)
+        self.recent = []
+        self.seen = 0
         self.survey = None
 
     def boundary(self):
@@ -167,14 +168,26 @@ class _WindowCycles:
             self.cycles.clear()
             self.invalid = True
         self.recent.append(window)
-        count = len(self.recent)
-        if count < 6 or count % 3:
+        self.seen += 1
+        if len(self.recent) > 3072:
+            del self.recent[:-1536]
+        count = min(len(self.recent), 1536)
+        if count < 6 or self.seen % 3:
             return False
-        recent = list(self.recent)
+        recent = self.recent
+        last = recent[-1]
         # Repeated blocks must be identical, cover >=100 Da and densely tile
         # that span. Repeated sparse PRM targets therefore do not qualify.
+        # Guard with O(1) endpoint comparisons before slicing to prevent O(W^2)
+        # blowups on high-MS2-count PASEF/DDA files.
         for size in range(2, min(512, count // 3) + 1):
-            a, b, c = recent[-3 * size : -2 * size], recent[-2 * size : -size], recent[-size:]
+            if recent[-1 - size] != last or recent[-1 - 2 * size] != last:
+                continue
+            if recent[-size] != recent[-2 * size] or recent[-size] != recent[-3 * size]:
+                continue
+            a = recent[-3 * size : -2 * size]
+            b = recent[-2 * size : -size]
+            c = recent[-size:]
             if a == b == c and _tiled(a, self.survey):
                 return True
         return False
@@ -185,6 +198,7 @@ class _WindowCycles:
         self.current.clear()
         self.cycles.clear()
         self.recent.clear()
+        self.seen = 0
 
 
 class _DetectedDIA(Exception):

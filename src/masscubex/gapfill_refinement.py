@@ -148,19 +148,27 @@ def refine_measurement(feature, measurement, config):
 
 
 def merge_refined(features, assignments, first, config, configs):
-    """Deduplicate seeds recovering the same polarity, mass and MS1 peak apex."""
+    """Deduplicate seeds recovering the same polarity, mass and MS1 peak apex.
+
+    Also deduplicates refined seeds whose MS1 refinement did not produce
+    ``peak_bounds`` (e.g. ``no_ms1_signal``, ``no_local_ms1_signal``,
+    ``no_local_peak``, ``single_observation``) using the same ``ms2`` mass and
+    ``ms2_seed_rt_tolerance`` window as unrefined seeding, preventing repeated
+    PASEF MS2 triggers from emitting duplicate empty/weak rows.
+    """
     retained = features[:first]
     mapping = {i: i for i in range(first)}
-    index = []
+    peak_index = []
+    fallback_index = []
     for old_index, feature in enumerate(features[first:], first):
         effective = config_for(feature.polarity, config, configs)
         radius = _radius(feature.mz, effective)
         apex_tol = max(1e-6, float(effective.ms2_rt_tolerance))
         matches = []
         if feature.gapfill_status == "peak_bounds" and feature.polarity != "unknown":
-            left = bisect_left(index, (feature.mz - radius, -1))
-            right = bisect_right(index, (feature.mz + radius, len(retained)))
-            for _, j in index[left:right]:
+            left = bisect_left(peak_index, (feature.mz - radius, -1))
+            right = bisect_right(peak_index, (feature.mz + radius, len(retained)))
+            for _, j in peak_index[left:right]:
                 previous = retained[j]
                 if (
                     previous.polarity == feature.polarity
@@ -173,12 +181,29 @@ def merge_refined(features, assignments, first, config, configs):
                     <= feature.rt_end_seconds + effective.ms2_rt_tolerance
                 ):
                     matches.append(j)
+        elif feature.gapfill_status not in {"peak_bounds", "fixed_window"}:
+            ms2_tol = mass_radius(feature.mz, effective, "ms2")
+            left = bisect_left(fallback_index, (feature.mz - ms2_tol, -1))
+            right = bisect_right(fallback_index, (feature.mz + ms2_tol, len(retained)))
+            for _, j in fallback_index[left:right]:
+                previous = retained[j]
+                if (
+                    previous.polarity == feature.polarity
+                    and previous.gapfill_status == feature.gapfill_status
+                    and previous.seed_rt_seconds is not None
+                    and feature.seed_rt_seconds is not None
+                    and abs(previous.seed_rt_seconds - feature.seed_rt_seconds)
+                    <= effective.ms2_seed_rt_tolerance
+                ):
+                    matches.append(j)
         if matches:
             mapping[old_index] = min(matches)
         else:
             mapping[old_index] = len(retained)
             if feature.gapfill_status == "peak_bounds":
-                insort(index, (feature.mz, len(retained)))
+                insort(peak_index, (feature.mz, len(retained)))
+            elif feature.gapfill_status != "fixed_window":
+                insort(fallback_index, (feature.mz, len(retained)))
             retained.append(feature)
     features[:] = retained
     return [

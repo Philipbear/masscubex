@@ -37,15 +37,40 @@ def _region_moments(intensity, fraction, minimum, clipped, iterations, clip_sigm
 
 
 @njit(cache=True)
+def _upper_log_mad(values):
+    """Upper-semi-MAD of log-intensities (1.4826 * median(lv[lv >= med] - med))."""
+    m = len(values)
+    if m == 0:
+        return 0.0, 0.0
+    lv = np.log(values)
+    med = float(np.median(lv))
+    upper_count = 0
+    for i in range(m):
+        if lv[i] >= med:
+            upper_count += 1
+    if upper_count == 0:
+        return med, 0.0
+    upper = np.empty(upper_count, dtype=np.float64)
+    u = 0
+    for i in range(m):
+        if lv[i] >= med:
+            upper[u] = lv[i] - med
+            u += 1
+    return med, 1.4826 * float(np.median(upper))
+
+
+@njit(cache=True)
 def _robust_region(intensity, width, fraction, minimum, floor, sigma, dense_scan):
     """Scale-invariant robust background estimator for one m/z bin.
 
-    - Dense shot-noise carpets (identified at scan level or via extreme bin
-      density / floor ties) use upper-semi-MAD in log-intensity on the lower
-      background fraction, with iterative 3-sigma linear clipping when floor
-      ties collapse log-MAD.
+    - Dense shot-noise carpets (identified at scan level via density or tight
+      log-intensity spread, or at bin level via extreme density, floor ties,
+      or flat electronic baseline) use upper-semi-MAD in log-intensity on the
+      lower background fraction, with iterative 3-sigma linear clipping when
+      floor ties collapse log-MAD.
     - Sparse vendor-thresholded spectra (e.g. Orbitrap FTMS) use gentle
-      low-tail moments so real co-eluting biological ions are preserved.
+      low-tail moments honoring ``sigma`` so real biological ions are preserved
+      without scan-to-scan threshold cliffs.
     """
     pos = intensity[intensity > 0]
     m = len(pos)
@@ -66,6 +91,12 @@ def _robust_region(intensity, width, fraction, minimum, floor, sigma, dense_scan
         or (m >= 600.0 * scale_bins)
         or (m >= 40 and tie_frac >= 0.25)
     )
+    if not use_full_bg and m >= 20:
+        # Flat electronic / FT background floor (e.g. tight narrow-spread blank
+        # scans) fails low_tail because bottom-10% sigma collapses below median.
+        _, full_sig = _upper_log_mad(pos)
+        if full_sig <= 0.25:
+            use_full_bg = True
     if use_full_bg:
         k0_sig = max(10, int(np.round(50.0 * scale_bins)))
         f_bg = 1.0 - k0_sig / m
@@ -77,21 +108,7 @@ def _robust_region(intensity, width, fraction, minimum, floor, sigma, dense_scan
         if nbg > m:
             nbg = m
         bg = np.partition(pos, nbg - 1)[:nbg]
-        lv = np.log(bg)
-        med = float(np.median(lv))
-        upper_count = 0
-        for i in range(nbg):
-            if lv[i] >= med:
-                upper_count += 1
-        sig = 0.0
-        if upper_count > 0:
-            upper = np.empty(upper_count, dtype=np.float64)
-            u = 0
-            for i in range(nbg):
-                if lv[i] >= med:
-                    upper[u] = lv[i] - med
-                    u += 1
-            sig = 1.4826 * float(np.median(upper))
+        med, sig = _upper_log_mad(bg)
         if sig <= 1e-6:
             cur = bg
             for _ in range(3):
@@ -117,26 +134,34 @@ def _robust_region(intensity, width, fraction, minimum, floor, sigma, dense_scan
         sd_val = (thr_val - base_val) / sigma if sigma > 0.0 else 0.0
         return base_val, sd_val, max(floor, thr_val), True
 
-    sparse_sigma = sigma if sigma < 3.0 else 3.0
     count = max(minimum, int(np.ceil(fraction * m)))
     if count > m:
         count = m
     selected = np.partition(pos, count - 1)[:count]
-    mu, sd = _moments(selected, sparse_sigma)
-    return mu, sd, max(floor, mu + sparse_sigma * sd), True
+    mu, sd = _moments(selected, sigma)
+    return mu, sd, max(floor, mu + sigma * sd), True
 
 
 @njit(cache=True, nogil=True)
 def _scan_is_dense(mz, intensity, width):
-    """Identify spectra carpeted with shot noise across the acquired m/z range."""
+    """Identify spectra carpeted with shot noise across the acquired m/z range.
+
+    Separates genuinely dense / tight-spread shot-noise carpets (Q-TOF, Waters,
+    profile centroids, medium-density noise blanks) from vendor-thresholded
+    biological Orbitrap spectra (wide multi-decade intensity spread) so rich
+    chromatographic apex scans do not trigger mid-run threshold cliffs.
+    """
     n = len(mz)
     if n < 25:
         return False
     total_pos = 0
     n_bins = 0
+    n_uall = 0
+    first_pos_mz = np.inf
+    last_pos_mz = -np.inf
     start = 0
-    # Upper bound on number of bins is n.
     counts = np.empty(n, dtype=np.float64)
+    ualls = np.empty(n, dtype=np.float64)
     while start < n:
         key = np.floor(mz[start] / width)
         end = start + 1
@@ -145,20 +170,40 @@ def _scan_is_dense(mz, intensity, width):
         c = 0
         for i in range(start, end):
             if intensity[i] > 0.0:
+                if mz[i] < first_pos_mz:
+                    first_pos_mz = mz[i]
+                if mz[i] > last_pos_mz:
+                    last_pos_mz = mz[i]
                 c += 1
         if c > 0:
             counts[n_bins] = float(c)
             n_bins += 1
             total_pos += c
+            if c >= 20:
+                pos_bin = np.empty(c, dtype=np.float64)
+                p = 0
+                for i in range(start, end):
+                    if intensity[i] > 0.0:
+                        pos_bin[p] = intensity[i]
+                        p += 1
+                _, u_sig = _upper_log_mad(pos_bin)
+                ualls[n_uall] = u_sig
+                n_uall += 1
         start = end
     if n_bins == 0:
         return False
-    span = mz[n - 1] - mz[0]
+    span = last_pos_mz - first_pos_mz
     if span < width:
         span = width
     pts_per_100da = total_pos * (100.0 / span)
     med_bin_100da = float(np.median(counts[:n_bins])) * (100.0 / width)
-    return (pts_per_100da >= 200.0) or (med_bin_100da >= 150.0)
+    if (pts_per_100da >= 350.0) or (med_bin_100da >= 300.0):
+        return True
+    if ((pts_per_100da >= 80.0) or (med_bin_100da >= 80.0)) and n_uall > 0:
+        med_uall = float(np.median(ualls[:n_uall]))
+        if med_uall <= 0.60:
+            return True
+    return False
 
 
 @njit(cache=True, nogil=True)
@@ -209,7 +254,7 @@ def profile_baseline_bins(mz, intensity, width):
             for i in range(start, end):
                 if intensity[i] <= 0.0:
                     zeros += 1
-            if zeros / length < 0.05:
+            if zeros / length < 0.20:
                 vals = intensity[start:end]
                 k = max(0, int(0.25 * (length - 1)))
                 q25 = float(np.partition(vals, k)[k])

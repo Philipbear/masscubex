@@ -235,7 +235,10 @@ def summarize_intervals(trace, config, polarity, feature_type, status, scan_indi
                     continue
                 valleys = [left]
                 for a, b in zip(peaks[:-1], peaks[1:]):
-                    valleys.append(left + int(a + np.argmin(values[a : b + 1])))
+                    if b - a >= 2:
+                        valleys.append(left + int(a + 1 + np.argmin(values[a + 1 : b])))
+                    else:
+                        valleys.append(left + int(b))
                 valleys.append(right)
                 # Half-open non-overlapping intervals [a, b) avoid valley double-counting.
                 for a, b in zip(valleys[:-1], valleys[1:]):
