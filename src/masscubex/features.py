@@ -15,7 +15,7 @@ from .summary import _span_state, summarize_intervals
 
 
 # Float state per live trace (float64 running intensity-weighted m/z prevents drift).
-WEIGHTED_MZ, TOTAL_INTENSITY, LAST_INTENSITY, LAST_OBSERVED_TIME, MZ_INT_SUM = range(5)
+WEIGHTED_MZ, TOTAL_INTENSITY, LAST_INTENSITY, LAST_OBSERVED_TIME = range(4)
 # Integer state: linked-list endpoints and observation/gap counters.
 HEAD_NODE, TAIL_NODE, NODE_COUNT, OBSERVATION_COUNT, MISSING_SCANS = range(5)
 
@@ -173,7 +173,6 @@ def _advance_tracks(
         track_values[slot, TOTAL_INTENSITY] = w
         track_values[slot, LAST_INTENSITY] = w
         track_values[slot, LAST_OBSERVED_TIME] = rt
-        track_values[slot, MZ_INT_SUM] = m_val * w
         available_nodes = _append_observation(
             slot,
             m_val,
@@ -269,7 +268,7 @@ class TraceTracker:
     def __init__(self, config: Config, capacity=1024, node_capacity=8192):
         self.config = config
         self.mass_regions = ms1_region_array(config)
-        self.track_values = np.zeros((capacity, 5), dtype=np.float64)
+        self.track_values = np.zeros((capacity, 4), dtype=np.float64)
         self.track_layout = np.zeros((capacity, 5), dtype=np.int64)
         self.nodes = np.empty((node_capacity, 4), dtype=np.float64)
         self.node_scans = np.empty(node_capacity, dtype=np.int64)
@@ -286,7 +285,7 @@ class TraceTracker:
         if self.available_tracks < peaks:
             old = len(self.track_values)
             size = max(old * 2, old + peaks - self.available_tracks)
-            self.track_values = np.vstack((self.track_values, np.zeros((size - old, 5))))
+            self.track_values = np.vstack((self.track_values, np.zeros((size - old, 4))))
             self.track_layout = np.vstack(
                 (self.track_layout, np.zeros((size - old, 5), dtype=np.int64))
             )
@@ -379,22 +378,32 @@ class TraceTracker:
         traces, _ = self._finish(finished_tracks)
         return traces
 
-    def _finish_features(self, finished_tracks, polarity):
+    def _finish_features(self, finished_tracks, polarity, discarded_spans=None):
         traces, scan_lists = self._finish(finished_tracks)
         for trace, scan_indices in zip(traces, scan_lists):
-            yield from summarize_trace(trace, self.config, polarity, scan_indices=scan_indices)
+            yield from summarize_trace(
+                trace,
+                self.config,
+                polarity,
+                scan_indices=scan_indices,
+                discarded_spans=discarded_spans,
+            )
 
-    def add_features(self, mz, intensity, threshold, rt, polarity="unknown", scan_index=-1):
+    def add_features(
+        self, mz, intensity, threshold, rt, polarity="unknown", scan_index=-1, discarded_spans=None
+    ):
         """Return features from the completed traces in this scan."""
         return self._finish_features(
-            self._advance(mz, intensity, threshold, rt, scan_index), polarity
+            self._advance(mz, intensity, threshold, rt, scan_index),
+            polarity,
+            discarded_spans=discarded_spans,
         )
 
-    def flush_features(self, polarity="unknown"):
+    def flush_features(self, polarity="unknown", discarded_spans=None):
         """Finish the remaining traces at EOF without a per-trace Python loop."""
         finished_tracks = self.active[: self.active_count].copy()
         self.active_count = 0
-        return self._finish_features(finished_tracks, polarity)
+        return self._finish_features(finished_tracks, polarity, discarded_spans=discarded_spans)
 
 
 @dataclass(slots=True)
@@ -450,7 +459,9 @@ class Feature:
     _peak_edges: tuple | None = field(default=None, repr=False, metadata={"tsv": False})
 
 
-def summarize_trace(trace, config: Config, polarity="unknown", *, scan_indices=None):
+def summarize_trace(
+    trace, config: Config, polarity="unknown", *, scan_indices=None, discarded_spans=None
+):
     """Segment and summarize one ion trace into chromatographic features."""
     trace = np.asarray(trace, dtype=np.float64)
     if not len(trace):
@@ -459,7 +470,13 @@ def summarize_trace(trace, config: Config, polarity="unknown", *, scan_indices=N
     if observed < config.min_scans:
         return
     yield from summarize_intervals(
-        trace, config, polarity, Feature, segmentation_status, scan_indices=scan_indices
+        trace,
+        config,
+        polarity,
+        Feature,
+        segmentation_status,
+        scan_indices=scan_indices,
+        discarded_spans=discarded_spans,
     )
 
 

@@ -57,12 +57,17 @@ def test_independent_minimum_evidence_and_outliers():
     for name in ("smoothing_seconds", "peak_distance_seconds"):
         assert getattr(tuned, name) == getattr(base, name)
         assert name not in info["applied_parameters"]
-    _, few = derive_settings(peaks(19), [0.5] * 100, spectra, base, "positive")
+    untuned, few = derive_settings(peaks(19), [0.5] * 100, spectra, base, "positive")
     assert few["status"] == "insufficient_representatives"
+    assert few["ms2_status"] == "insufficient_representatives"
+    assert untuned.ms2_mz_tolerance_da == base.ms2_mz_tolerance_da
+    assert untuned.ms2_mz_tolerance_ppm == base.ms2_mz_tolerance_ppm
     partial, info = derive_settings(peaks(), [0.5] * 100, spectra[:19], base, "positive")
-    assert info["status"] == "tuned" and info["ms2_status"] != "tuned"
-    assert partial.ms2_mz_tolerance_da == base.ms2_mz_tolerance_da
-    assert partial.ms2_mz_tolerance_ppm == base.ms2_mz_tolerance_ppm
+    assert info["status"] == "tuned" and info["ms2_status"] == "ms1_fallback"
+    assert partial.ms2_mz_tolerance_da == pytest.approx(0.01)
+    assert partial.ms2_mz_tolerance_ppm == pytest.approx(
+        min(base.tuning_search_ppm, max(10.0, 2.0 * partial.mz_tolerance_ppm))
+    )
 
 
 def test_quantized_masses_do_not_reject_every_nonzero_error():

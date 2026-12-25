@@ -305,10 +305,10 @@ def _query_thresholds(
     iterations,
     clip_sigma,
     sigma,
+    dense_scan,
 ):
     # mode: 0 = low_tail, 1 = clipped, 2 = robust
     result = np.full(len(targets), floor)
-    dense_scan = _scan_is_dense(mz, intensity, width) if mode == 2 else False
     previous_key, previous_value = np.nan, floor
     # Reuse a bin's estimate when several simultaneous MS2 targets share it.
     for i in np.argsort(targets):
@@ -343,14 +343,10 @@ def _query_thresholds(
     return result
 
 
-def regional_thresholds(mz, intensity, targets, config):
-    """Evaluate noise where an MS2 target has no centroid, without adding fake peaks.
-
-    Inputs are already normalized raw MS1 arrays. Profile inputs remain profile
-    samples when evaluated directly for gap-fill imputation.
-    """
+def regional_thresholds_with_density(mz, intensity, targets, config):
+    """Evaluate local noise thresholds and return whether the scan is a dense noise carpet."""
     if config.noise_mode == "none":
-        return np.full(len(targets), config.min_intensity)
+        return np.full(len(targets), config.min_intensity), False
     mode = (
         2
         if config.noise_estimator == "robust"
@@ -358,7 +354,10 @@ def regional_thresholds(mz, intensity, targets, config):
         if config.noise_estimator == "clipped"
         else 0
     )
-    return _query_thresholds(
+    dense_scan = (
+        bool(_scan_is_dense(mz, intensity, float(config.noise_window_da))) if mode == 2 else False
+    )
+    thresholds = _query_thresholds(
         mz,
         intensity,
         targets,
@@ -371,4 +370,15 @@ def regional_thresholds(mz, intensity, targets, config):
         config.noise_iterations,
         float(config.noise_clip_sigma),
         float(config.noise_sigma),
+        dense_scan,
     )
+    return thresholds, dense_scan
+
+
+def regional_thresholds(mz, intensity, targets, config):
+    """Evaluate noise where an MS2 target has no centroid, without adding fake peaks.
+
+    Inputs are already normalized raw MS1 arrays. Profile inputs remain profile
+    samples when evaluated directly for gap-fill imputation.
+    """
+    return regional_thresholds_with_density(mz, intensity, targets, config)[0]

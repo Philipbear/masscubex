@@ -21,6 +21,17 @@ correlation (default `>= 0.85`; `>= 0.88` for `z > 1`):
   even under wide Q-TOF tolerances.
 - Requires a genuine fractional `+1/z` edge for `z > 1` components so
   `+2/(z=2)` (`+1.00 Da`) never collides with `z=1` `13C`.
+- Because `GroupingSpectra` stores post-noise-filter MS1 centroids while
+  `ms2_seeded` features carry raw unfiltered MS1 traces, below-noise `ms2_seeded`
+  features with `scan_count >= 3` also check direct trace correlation against
+  MS1 parents.
+- **Weak `ms2_seeded` leaf absorption**: `ms2_seeded` features with
+  `scan_count < 3` (including `scan_count == 0` imputed/absent MS1) that
+  co-elute tightly inside an MS1-supported (`>= 3`-scan) parent's bounds within
+  the `+1/z` or `+2/z` nuclear mass-defect band (preserving the strict `+H2`
+  guard and parent intensity dominance) are absorbed strictly as leaf isotope
+  children (`correlation: null`, `shared_scans: 0..2`). Weak leaves never become
+  `M+0` roots, never infer `z > 1`, and never chain to further leaves.
 
 ## Stage 2: Adducts, neutral losses and MS2-supported ISF
 

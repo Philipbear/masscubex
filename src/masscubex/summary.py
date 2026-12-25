@@ -202,7 +202,9 @@ def _weighted_central_mz(mz_slice, values, apex_rel):
     return float(mz_slice[apex_rel])
 
 
-def summarize_intervals(trace, config, polarity, feature_type, status, scan_indices=None):
+def summarize_intervals(
+    trace, config, polarity, feature_type, status, scan_indices=None, discarded_spans=None
+):
     mz_arr = np.asarray(trace[:, 0], dtype=np.float64)
     y = np.asarray(trace[:, 1], dtype=np.float64)
     seconds = np.asarray(trace[:, 2], dtype=np.float64)
@@ -265,6 +267,15 @@ def summarize_intervals(trace, config, polarity, feature_type, status, scan_indi
         # Discard non-chromatographic sawtooth/flat-bleed noise while keeping
         # genuinely bell-shaped broad/tailing metabolites and smooth multi-isomer EICs.
         if guarded and gsim < 0.50:
+            if discarded_spans is not None:
+                discarded_spans.append(
+                    (
+                        _weighted_central_mz(mz_arr[left:right], values, apex_rel),
+                        float(times[0]),
+                        float(times[-1]),
+                        polarity,
+                    )
+                )
             continue
         mass = _weighted_central_mz(mz_arr[left:right], values, apex_rel)
         height = float(y[apex])

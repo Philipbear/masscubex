@@ -80,10 +80,11 @@ def test_sparse_region_falls_back_without_relaxing_quality_or_minimum_count():
         assert region.mz_tolerance_da == config.mz_tolerance_da
         assert region.mz_tolerance_ppm == config.mz_tolerance_ppm
         assert details["ms2_status"] == "file_wide_fallback"
-        assert region.ms2_mz_tolerance_da == Config().ms2_mz_tolerance_da
-        assert region.ms2_mz_tolerance_ppm == max(
-            Config().ms2_mz_tolerance_ppm, region.mz_tolerance_ppm,
-        )
+        assert info["ms2_status"] == "ms1_fallback"
+        assert region.ms2_mz_tolerance_da == config.ms2_mz_tolerance_da
+        assert region.ms2_mz_tolerance_da <= Config().tuning_search_da
+        assert region.ms2_mz_tolerance_ppm == config.ms2_mz_tolerance_ppm
+        assert region.ms2_mz_tolerance_ppm >= region.mz_tolerance_ppm
 
 
 def test_high_mass_da_error_is_not_copied_into_low_mass_fallback():
@@ -215,12 +216,20 @@ def test_repeated_ms2_does_not_satisfy_distinct_anchor_minimum():
         anchors, [1] * 30, spectra, Config(), "positive", mass_range=(100, 1100)
     )
     assert info["regions"][0]["ms2_representative_count"] == 1
+    assert info["ms2_status"] == "ms1_fallback"
     assert all(r["ms2_status"] == "file_wide_fallback" for r in info["regions"])
     assert all(
-        r.ms2_mz_tolerance_ppm == max(Config().ms2_mz_tolerance_ppm, r.mz_tolerance_ppm)
+        r.ms2_mz_tolerance_ppm == min(Config().tuning_search_ppm, max(10.0, 2.0 * config.mz_tolerance_ppm))
         for r in config.mass_regions
     )
-    assert all(r.ms2_mz_tolerance_da == Config().ms2_mz_tolerance_da for r in config.mass_regions)
+    assert all(
+        r.ms2_mz_tolerance_da
+        == max(
+            config.ms2_mz_tolerance_da,
+            min(Config().tuning_search_da, max(0.01, 2.0 * r.mz_tolerance_da)),
+        )
+        for r in config.mass_regions
+    )
 
 
 def test_range_windows_union_and_observed_extension(tmp_path):

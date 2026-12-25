@@ -775,3 +775,300 @@ def test_valley_split_keeps_dipped_peak_inside_its_own_interval():
     assert fs[0].rt_end_seconds < fs[1].rt_start_seconds
     assert fs[0].rt_apex_seconds <= fs[0].rt_end_seconds
     assert fs[1].rt_start_seconds <= fs[1].rt_apex_seconds
+
+
+# ---------------------------------------------------------------------------
+# 7. MS1-Fallback MS2 Tuning, Weak ms2_seeded Leaf Isotopes, Fast XML & Cache
+# ---------------------------------------------------------------------------
+
+
+def test_untuned_ms2_scales_from_tuned_ms1_and_respects_overrides():
+    from masscubex.tuning import Representative, derive_settings
+
+    # Tight high-res MS1 (~3 ppm) with 0 MS2 representatives -> bounded MS1 fallback (0.01 Da, 10 ppm)
+    tight = [
+        Representative(150.0 + 25.0 * i, 20.0 + 3.0 * i, 17.0 + 3.0 * i, 23.0 + 3.0 * i, 1e5, 6.0, 12.0, (150.0 + 25.0 * i) * 3e-6, 3.0, 12, 0.96)
+        for i in range(25)
+    ]
+    cfg_t, info_t = derive_settings(tight, [0.5] * 100, [], Config(), "positive")
+    assert info_t["status"] == "tuned" and info_t["ms2_status"] == "ms1_fallback"
+    assert cfg_t.ms2_mz_tolerance_da == pytest.approx(0.01)
+    assert cfg_t.ms2_mz_tolerance_ppm == pytest.approx(10.0)
+    assert all(r.ms2_mz_tolerance_da <= 0.025 for r in cfg_t.mass_regions)
+
+    # Wide Q-TOF MS1 (~22 ppm, high-mass Da=0.018) -> capped at pilot search (0.025 Da, 50 ppm)
+    wide = [
+        Representative(700.0 + 10.0 * i, 20.0 + 3.0 * i, 17.0 + 3.0 * i, 23.0 + 3.0 * i, 1e5, 6.0, 12.0, (700.0 + 10.0 * i) * 22e-6, 22.0, 12, 0.96)
+        for i in range(25)
+    ]
+    cfg_w, info_w = derive_settings(wide, [0.5] * 100, [], Config(), "positive")
+    assert info_w["ms2_status"] == "ms1_fallback"
+    assert cfg_w.ms2_mz_tolerance_da <= 0.025
+    assert cfg_w.ms2_mz_tolerance_ppm == pytest.approx(50.0)
+    assert cfg_w.mass_regions[-1].ms2_mz_tolerance_da == pytest.approx(0.025)
+
+    # Untuned MS1 (<20 peaks) keeps 0.1 Da default; explicit override stays protected.
+    cfg_u, info_u = derive_settings(tight[:10], [0.5] * 100, [], Config(), "positive")
+    assert info_u["status"] == "insufficient_representatives"
+    assert info_u["ms2_status"] == "insufficient_representatives"
+    assert cfg_u.ms2_mz_tolerance_da == 0.1
+    cfg_lock, _ = derive_settings(tight, [0.5] * 100, [], Config(ms2_mz_tolerance_da=0.04), "positive")
+    assert cfg_lock.ms2_mz_tolerance_da == 0.04
+
+
+def test_weak_ms2_seeded_leaf_isotope_absorption_and_boundaries():
+    y = np.array([1, 4, 12, 20, 12, 4, 1], dtype=np.float64)
+    m0 = 311.0814
+    f_m0 = _make_feature(m0, y * 1000.0)
+
+    # 1. scan_count == 0 (no raw MS1) ms2_seeded M+1 -> absorbed as leaf M+1, corr=None, JSON-safe!
+    f_seed0 = Feature(
+        mz=m0 + 1.003355,
+        rt_apex_seconds=3.0,
+        rt_start_seconds=0.0,
+        rt_end_seconds=6.0,
+        peak_height=10.0,
+        peak_area=None,
+        scan_count=0,
+        apex_noise_threshold=100.0,
+        apex_threshold_ratio=None,
+        polarity="positive",
+        feature_origin="ms2_seeded",
+        ms1_quant_status="imputed_noise",
+        trace=np.empty((0, 2)),
+    )
+    # 2. scan_count == 1 ms2_seeded M+2 (34S) -> absorbed as leaf M+2, shared_scans=1
+    f_seed1 = Feature(
+        mz=m0 + 1.9958,
+        rt_apex_seconds=3.0,
+        rt_start_seconds=2.5,
+        rt_end_seconds=3.5,
+        peak_height=50.0,
+        peak_area=0.0,
+        scan_count=1,
+        apex_noise_threshold=None,
+        apex_threshold_ratio=None,
+        polarity="positive",
+        feature_origin="ms2_seeded",
+        ms1_quant_status="gap_filled",
+        trace=np.array([[50.0, 3.0]], dtype=np.float64),
+    )
+    # 3. scan_count == 0 ms2_seeded at +H2 (+2.01565 Da) -> MUST NOT be absorbed!
+    f_h2 = Feature(
+        mz=m0 + 2.01565,
+        rt_apex_seconds=3.0,
+        rt_start_seconds=0.0,
+        rt_end_seconds=6.0,
+        peak_height=10.0,
+        peak_area=None,
+        scan_count=0,
+        apex_noise_threshold=100.0,
+        apex_threshold_ratio=None,
+        polarity="positive",
+        feature_origin="ms2_seeded",
+        ms1_quant_status="imputed_noise",
+        trace=np.empty((0, 2)),
+    )
+    # 4. Second ms2_seeded leaf at M+3 chained only off f_seed1 (scan_count=1) -> MUST NOT chain!
+    f_chain = Feature(
+        mz=m0 + 1.9958 + 1.003355,
+        rt_apex_seconds=3.0,
+        rt_start_seconds=0.0,
+        rt_end_seconds=6.0,
+        peak_height=5.0,
+        peak_area=None,
+        scan_count=0,
+        apex_noise_threshold=100.0,
+        apex_threshold_ratio=None,
+        polarity="positive",
+        feature_origin="ms2_seeded",
+        ms1_quant_status="imputed_noise",
+        trace=np.empty((0, 2)),
+    )
+    feats = [f_m0, f_seed0, f_seed1, f_h2, f_chain]
+    stats = {}
+    with GroupingSpectra(dtype="float64") as sp:
+        # Put ONLY f_m0 in noise-filtered GroupingSpectra (simulating below-noise seeded peaks).
+        for val, t in f_m0.trace:
+            sp.append(float(t), "positive", np.array([f_m0.mz]), np.array([val]))
+        group_ions(feats, [], Config(adduct_ids=(1,)), stats, spectra=sp)
+
+    assert f_m0.isotope_state == "M+0" and f_m0.is_isotope is False
+    assert f_seed0.is_isotope is True and f_seed0.isotope_state == "M+1"
+    assert f_seed0.group_id == f_m0.group_id
+    assert f_seed1.is_isotope is True and f_seed1.isotope_state == "M+2"
+    assert f_seed1.group_id == f_m0.group_id
+    # +H2 and chained-off-leaf remain independent M+0!
+    assert f_h2.is_isotope is False and f_h2.isotope_state == "M+0" and f_h2.group_id != f_m0.group_id
+    assert f_chain.is_isotope is False and f_chain.isotope_state == "M+0" and f_chain.group_id != f_m0.group_id
+    assert stats["isotope_relations"] == 2
+    # All ion_relations must serialize strictly with allow_nan=False (correlation=None for leaves).
+    encoded = json.dumps([list(f.ion_relations) for f in feats], allow_nan=False)
+    assert '"correlation": null' in encoded
+    seed1_rel = f_seed1.ion_relations[0]
+    assert seed1_rel["shared_scans"] == 1
+
+
+def test_below_noise_ms2_seeded_ge3_scans_correlates_via_raw_trace():
+    # ms2_seeded M+1 with 7 raw MS1 scans is absent from noise-filtered GroupingSpectra
+    # yet still correlates with M+0 via direct trace alignment!
+    y = np.array([1, 4, 12, 20, 12, 4, 1], dtype=np.float64)
+    m0 = 300.1234
+    f_m0 = _make_feature(m0, y * 1000.0)
+    f_m1 = _make_feature(m0 + 1.003355, y * 40.0)
+    f_m1.feature_origin = "ms2_seeded"
+    f_m1.ms1_quant_status = "gap_filled"
+    stats = {}
+    with GroupingSpectra(dtype="float64") as sp:
+        # Deliberately omit f_m1 from GroupingSpectra (below MS1 noise threshold).
+        for val, t in f_m0.trace:
+            sp.append(float(t), "positive", np.array([f_m0.mz]), np.array([val]))
+        group_ions([f_m0, f_m1], [], Config(adduct_ids=(1,)), stats, spectra=sp)
+    assert f_m1.is_isotope is True and f_m1.isotope_state == "M+1"
+    assert f_m1.group_id == f_m0.group_id
+    assert stats["isotope_relations"] == 1
+
+
+def test_fast_local_tag_and_scan_cache_ms1_retention_on_ms2_overflow(tmp_path):
+    from lxml import etree
+    from masscubex.readers import _local
+    from masscubex.scan_cache import ScanSource
+
+    assert _local(etree.Element("{http://psi.hupo.org/ms/mzml}cvParam")) == "cvParam"
+    assert _local(etree.Element("scan")) == "scan"
+    assert _local(etree.Comment("note")) == ""
+
+    # High-MS2 file where MS1+MS2 overflows budget but MS1 alone fits: ms1() replays without re-reading!
+    spectra = []
+    for i in range(5):
+        spectra.append(mzml_spectrum(i * 10 + 1, float(i), [100.0, 200.0], [50.0, 80.0]))
+        for j in range(15):
+            spectra.append(
+                mzml_spectrum(
+                    i * 10 + 2 + j,
+                    float(i) + 0.02 * (j + 1),
+                    np.linspace(50.0, 400.0, 80),
+                    np.full(80, 10.0),
+                    level=2,
+                    precursor=precursor_mzml(200.0),
+                )
+            )
+    path = write_mzml(tmp_path / "hi_ms2.mzML", spectra)
+    # 0.02 MB = 20 KB: MS1 (~2 KB) fits, MS1+MS2 (~120 KB) overflows!
+    src = ScanSource(path, Config(scan_cache_mb=0.02))
+    _ = list(src.scans(ms2_metadata_only_on_overflow=True))
+    assert not src._complete and src._ms1_complete
+    assert src.stats["reader_passes"] == 1
+    ms1_again = list(src.ms1())
+    assert len(ms1_again) == 5
+    assert src.stats["reader_passes"] == 1 and src.stats["replay_passes"] == 1
+    assert src.stats["peak_bytes"] <= src.budget
+
+
+def test_discarded_ms1_bleed_span_is_not_resurrected_by_ms2_seeding(tmp_path):
+    # Sawtooth background bleed at m/z 529.46 across 25 scans is rejected by
+    # peak_shape_guard in MS1 and must NOT be resurrected by ms2_seeded!
+    # Meanwhile a genuine weak 1-peak small-molecule ion at m/z 300.10 IS kept.
+    spectra = []
+    idx = 1
+    bleed_y = [5000.0 if i % 2 == 0 else 1500.0 for i in range(25)]
+    weak_y = [0.0] * 10 + [20.0, 50.0, 100.0, 50.0, 20.0] + [0.0] * 10
+    for i in range(25):
+        mzs = [529.46]
+        ys = [bleed_y[i]]
+        if weak_y[i] > 0:
+            mzs.insert(0, 300.10)
+            ys.insert(0, weak_y[i])
+        spectra.append(mzml_spectrum(idx, float(i), mzs, ys))
+        idx += 1
+    for rt in (2.0, 7.0, 12.0, 17.0, 22.0):
+        spectra.append(
+            mzml_spectrum(
+                idx, rt + 0.1, [100.0], [50.0], level=2, precursor=precursor_mzml(529.46)
+            )
+        )
+        idx += 1
+    # Genuine 1-peak MS2 on the weak below-floor ion at m/z 300.10
+    spectra.append(
+        mzml_spectrum(idx, 12.1, [150.0], [30.0], level=2, precursor=precursor_mzml(300.10))
+    )
+    src = write_mzml(tmp_path / "bleed_ms2.mzML", spectra)
+    out = tmp_path / "out.parquet"
+    res = process_file(src, out, config=Config(auto_tune=False, noise_mode="none", min_intensity=200.0))
+    meta = json.loads(Path(str(out) + ".json").read_text())
+    rows = list(iter_feature_rows(out))
+    assert meta["discarded_ms1_noise_spans"] == 1
+    assert meta["ms2_unassigned_reasons"].get("discarded_ms1_noise") == 5
+    assert res.features == 1 and len(rows) == 1
+    assert rows[0]["feature_origin"] == "ms2_seeded"
+    assert rows[0]["mz"] == pytest.approx(300.10, abs=1e-4)
+    assert meta["ms2_assigned"] + meta["ms2_unassigned"] == meta["ms2_scans"] == 6
+
+
+def test_noisy_sawtooth_ms2_gapfill_pruned_while_clean_weak_peak_preserved(tmp_path):
+    spectra = []
+    idx = 1
+    saw_y = [80.0 if i % 2 == 0 else 10.0 for i in range(15)]
+    bell_y = [0.0, 0.0, 0.0, 0.0, 10.0, 30.0, 70.0, 100.0, 70.0, 30.0, 10.0, 0.0, 0.0, 0.0, 0.0]
+    for i in range(15):
+        mzs = [400.0]
+        ys = [saw_y[i]]
+        if bell_y[i] > 0:
+            mzs.insert(0, 250.0)
+            ys.insert(0, bell_y[i])
+        spectra.append(mzml_spectrum(idx, float(i), mzs, ys))
+        idx += 1
+    # 1-peak MS2 on both ions (both below min_intensity=200)
+    spectra.append(mzml_spectrum(idx, 7.1, [120.0], [50.0], level=2, precursor=precursor_mzml(400.0)))
+    idx += 1
+    spectra.append(mzml_spectrum(idx, 7.2, [120.0], [50.0], level=2, precursor=precursor_mzml(250.0)))
+    src = write_mzml(tmp_path / "saw_gapfill.mzML", spectra)
+    out = tmp_path / "out.parquet"
+    res = process_file(src, out, config=Config(auto_tune=False, noise_mode="none", min_intensity=200.0))
+    meta = json.loads(Path(str(out) + ".json").read_text())
+    rows = list(iter_feature_rows(out))
+    assert meta["ms2_unassigned_reasons"].get("noisy_ms1_gapfill") == 1
+    assert res.features == 1 and rows[0]["mz"] == pytest.approx(250.0, abs=1e-4)
+    assert meta["ms2_assigned"] == 1 and meta["ms2_unassigned"] == 1
+
+
+def test_dense_carpet_sub_noise_shot_noise_seed_pruned_while_clean_weak_peak_kept(tmp_path):
+    rng = np.random.default_rng(777)
+    spectra = []
+    idx = 1
+    # 15 scans with dense Q-TOF shot-noise carpet (~450 pts/100Da, median ~20, robust thr ~70)
+    bell = [0.0, 0.0, 0.0, 0.0, 15.0, 30.0, 50.0, 60.0, 50.0, 30.0, 15.0, 0.0, 0.0, 0.0, 0.0]
+    base_mz = np.linspace(100.0, 500.0, 1800)
+    # Keep tiny holes around 250.5 and 350.5 so only our controlled test signals appear there.
+    keep = (np.abs(base_mz - 250.5) > 0.05) & (np.abs(base_mz - 350.5) > 0.05)
+    bg_mz = base_mz[keep]
+    for i in range(15):
+        bg_y = rng.lognormal(3.0, 0.25, len(bg_mz))  # ~20, robust thr ~60-75
+        mzs = [bg_mz]
+        ys = [bg_y]
+        if i == 7:
+            # Isolated 1-scan sub-noise shot-noise blip at 250.5 (height=35 <= thr)
+            mzs.append(np.array([250.5]))
+            ys.append(np.array([35.0]))
+        if bell[i] > 0:
+            # Clean weak sub-noise bell peak at 350.5 (height=60 <= thr, 7-scan Gaussian)
+            mzs.append(np.array([350.5]))
+            ys.append(np.array([bell[i]]))
+        all_mz = np.concatenate(mzs)
+        all_y = np.concatenate(ys)
+        order = np.argsort(all_mz)
+        spectra.append(mzml_spectrum(idx, float(i), all_mz[order], all_y[order]))
+        idx += 1
+    # 1-peak MS2 on the random shot-noise blip and on the genuine weak bell peak
+    spectra.append(mzml_spectrum(idx, 7.1, [110.0], [20.0], level=2, precursor=precursor_mzml(250.5)))
+    idx += 1
+    spectra.append(mzml_spectrum(idx, 7.2, [110.0], [20.0], level=2, precursor=precursor_mzml(350.5)))
+    src = write_mzml(tmp_path / "dense_seed.mzML", spectra)
+    out = tmp_path / "out.parquet"
+    process_file(src, out, config=Config(auto_tune=False))
+    meta = json.loads(Path(str(out) + ".json").read_text())
+    rows = list(iter_feature_rows(out))
+    seeded = [r for r in rows if r["feature_origin"] == "ms2_seeded"]
+    assert meta["ms2_unassigned_reasons"].get("noise_floor_ms2_seed") == 1
+    assert len(seeded) == 1 and seeded[0]["mz"] == pytest.approx(350.5, abs=1e-4)
+    assert meta["ms2_assigned"] + meta["ms2_unassigned"] == meta["ms2_scans"] == 2

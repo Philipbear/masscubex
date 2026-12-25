@@ -140,7 +140,11 @@ def _polarity(params):
 
 
 def _local(element):
-    return etree.QName(element).localname if isinstance(element.tag, str) else ""
+    tag = element.tag
+    if not isinstance(tag, str):
+        return ""
+    end = tag.rfind("}")
+    return tag[end + 1 :] if end != -1 else tag
 
 
 def _release(element):

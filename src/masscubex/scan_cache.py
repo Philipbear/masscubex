@@ -52,7 +52,9 @@ class ScanSource:
         )
         self.budget = int(config.scan_cache_mb * 1024**2)
         self._scans = []
+        self._ms1_scans = []
         self._complete = False
+        self._ms1_complete = False
         self._attempted = False
         self.stats = dict(budget_bytes=self.budget, peak_bytes=0, reader_passes=0, replay_passes=0)
 
@@ -63,11 +65,17 @@ class ScanSource:
                 if not ms1_only or not isinstance(scan, MS2Scan):
                     yield replace(scan) if isinstance(scan, MS2Scan) else scan
             return
+        if ms1_only and self._ms1_complete:
+            self.stats["replay_passes"] += 1
+            yield from self._ms1_scans
+            return
         retaining = not ms1_only and not self._attempted and self.budget > 0
+        retaining_ms1 = retaining
         if not ms1_only:
             self._attempted = True
         self.stats["reader_passes"] += 1
         retained = 0
+        retained_ms1 = 0
         try:
             if ms1_only:
                 options = {**self.options, "include_ms2": False, "decode_ms2": False, "sum_ms2": False}
@@ -84,20 +92,50 @@ class ScanSource:
                 options = self.options
             with closing(iter_scans(self.path, **options)) as scans:
                 for scan in scans:
+                    is_ms2 = isinstance(scan, MS2Scan)
                     if retaining:
                         size = _retained_size(scan)
                         if retained + size <= self.budget:
-                            self._scans.append(replace(scan) if isinstance(scan, MS2Scan) else scan)
+                            self._scans.append(replace(scan) if is_ms2 else scan)
                             retained += size
-                            self.stats["peak_bytes"] = retained
+                            if not is_ms2:
+                                retained_ms1 += size
+                            self.stats["peak_bytes"] = max(self.stats["peak_bytes"], retained)
                         else:
+                            # Combined MS1+MS2 overflowed; keep MS1 scans alone if they fit
+                            # so ms2_gapfill avoids re-streaming multi-GB high-MS2 files.
+                            if retaining_ms1:
+                                self._ms1_scans = [s for s in self._scans if not isinstance(s, MS2Scan)]
+                                if not is_ms2:
+                                    if retained_ms1 + size <= self.budget:
+                                        self._ms1_scans.append(scan)
+                                        retained_ms1 += size
+                                        self.stats["peak_bytes"] = max(
+                                            self.stats["peak_bytes"], retained_ms1
+                                        )
+                                    else:
+                                        self._ms1_scans.clear()
+                                        retaining_ms1 = False
                             self._scans.clear()
                             retaining = False
+                    elif retaining_ms1 and not is_ms2:
+                        size = _retained_size(scan)
+                        if retained_ms1 + size <= self.budget:
+                            self._ms1_scans.append(scan)
+                            retained_ms1 += size
+                            self.stats["peak_bytes"] = max(self.stats["peak_bytes"], retained_ms1)
+                        else:
+                            self._ms1_scans.clear()
+                            retaining_ms1 = False
                     yield scan
             self._complete = retaining
+            if not self._complete and retaining_ms1:
+                self._ms1_complete = True
         finally:
             if not self._complete:
                 self._scans.clear()
+            if not self._ms1_complete:
+                self._ms1_scans.clear()
 
     def ms1(self):
         yield from self.scans(ms1_only=True)
@@ -105,4 +143,6 @@ class ScanSource:
     def release(self):
         """Release decoded arrays once all numerical passes have finished."""
         self._scans.clear()
+        self._ms1_scans.clear()
         self._complete = False
+        self._ms1_complete = False

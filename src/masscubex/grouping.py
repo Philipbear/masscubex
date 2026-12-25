@@ -249,19 +249,32 @@ def _discover_isotope_envelopes(
         ordered = len(times) <= 1 or bool(np.all(times[:-1] < times[1:]))
         if ordered:
             n_pos, r_pos = _positive_correlation(x, y)
-            if n_pos < 3:
-                return n_pos, float("nan")
-            with np.errstate(invalid="ignore", divide="ignore"):
-                r_full = float(pearson_correlation(x, y))
+            if n_pos >= 3:
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    r_full = float(pearson_correlation(x, y))
+            else:
+                r_full = float("nan")
         else:
             n_pos, r_pos = trace_correlation(fa.trace, np.column_stack((y, times)))
-            if n_pos < 3:
-                return n_pos, float("nan")
             r_full = r_pos
-        best_r = r_pos if math.isfinite(r_pos) else -1.0
-        if math.isfinite(r_full) and r_full > best_r:
+        best_n = n_pos
+        best_r = r_pos if (n_pos >= 3 and math.isfinite(r_pos)) else -1.0
+        if n_pos >= 3 and math.isfinite(r_full) and r_full > best_r:
             best_r = r_full
-        return n_pos, best_r
+        # GroupingSpectra holds noise-filtered MS1 scans, whereas ms2_seeded
+        # features carry raw unfiltered MS1 traces. Also check direct trace
+        # alignment when either feature is ms2_seeded.
+        if (
+            (fu.feature_origin == "ms2_seeded" or fv.feature_origin == "ms2_seeded")
+            and len(fu.trace) >= 3
+            and len(fv.trace) >= 3
+        ):
+            tn, tr = trace_correlation(fu.trace, fv.trace)
+            if tn >= 3 and math.isfinite(tr) and (best_n < 3 or tr > best_r):
+                best_n, best_r = tn, tr
+        if best_n < 3:
+            return best_n, float("nan")
+        return best_n, best_r
 
     def diff_tolerance(mz_val, pol):
         eff = eff_by_pol[pol]
@@ -446,6 +459,109 @@ def _discover_isotope_envelopes(
                 charge_of[node] = zz
                 remaining.discard(node)
 
+    # Stage 1b: Strictly leaf-only absorption of weak ms2_seeded (scan_count < 3)
+    # isotope candidates under co-eluting MS1-supported (>= 3 scan) parents.
+    # Weak leaves never become M+0 roots, never invent z > 1, and never chain.
+    parent_info = {}  # node_idx -> (root_idx, step_u, z)
+    for root_idx, members in envelopes.items():
+        z_root = charge_of[root_idx]
+        parent_info[root_idx] = (root_idx, 0, z_root)
+        for node_idx, step_k, zz, _, _, _ in members:
+            parent_info[node_idx] = (root_idx, step_k, zz)
+    for u in remaining:
+        parent_info[u] = (u, 0, 1)
+
+    if parent_info:
+        parent_ids = np.array(
+            sorted(parent_info, key=lambda idx: masses[idx]), dtype=np.int64
+        )
+        parent_masses = masses[parent_ids]
+        for v in range(n):
+            if v in iso_child_root or v in envelopes:
+                continue
+            fv = features[v]
+            pol = polarities[v]
+            if (
+                pol not in valid_polarities
+                or fv.feature_origin != "ms2_seeded"
+                or fv.scan_count >= 3
+            ):
+                continue
+            eff = eff_by_pol[pol]
+            v_mz = masses[v]
+            v_rt = apices[v]
+            v_h = heights[v]
+            ms2_tol = min(0.01, mass_radius(v_mz, eff, "ms2"))
+            rt_pad = max(eff.ms2_rt_tolerance, 1.0)
+            i0 = int(np.searchsorted(parent_masses, v_mz - 2.03))
+            i1 = int(np.searchsorted(parent_masses, v_mz - 0.30, side="right"))
+            best_cand = None  # (rank, root_idx, step_v, z, parent_u)
+            for idx in range(i0, i1):
+                u = int(parent_ids[idx])
+                if polarities[u] != pol:
+                    continue
+                root_idx, step_u, z = parent_info[u]
+                rt_tol = min(eff.group_rt_tolerance, 1.5) if z > 1 else eff.group_rt_tolerance
+                fu = features[u]
+                if abs(v_rt - apices[u]) > rt_tol:
+                    continue
+                if not (fu.rt_start_seconds - rt_pad <= v_rt <= fu.rt_end_seconds + rt_pad):
+                    continue
+                dtol = diff_tolerance(masses[u], pol)
+                eps = min(max(dtol, ms2_tol) / z, 0.006 / z) if z > 1 else max(dtol, ms2_tol)
+                dm = v_mz - masses[u]
+                band1_lo, band1_hi = (0.9963, 1.0043) if z == 1 else (0.9980, 1.0045)
+                step_v = None
+                dm_err = None
+                if band1_lo / z - eps <= dm <= band1_hi / z + eps:
+                    cand_step = step_u + 1
+                    if cand_step == 2 and (v_mz - masses[root_idx]) > 2.0110 / z:
+                        continue
+                    max_r1 = min(1.0, 0.0015 * (z * masses[u]) + 0.35)
+                    if v_h > 0.0 and v_h > heights[u] * max_r1:
+                        continue
+                    step_v = cand_step
+                    dm_err = abs(dm - C13_DELTA / z)
+                elif 1.9950 / z - eps <= dm <= min(2.0070 / z + eps, 2.0110 / z):
+                    cand_step = step_u + 2
+                    if cand_step == 2 and (v_mz - masses[root_idx]) > 2.0110 / z:
+                        continue
+                    if v_h > 0.0 and v_h > heights[u]:
+                        continue
+                    step_v = cand_step
+                    dm_err = min(
+                        abs(dm - 1.995796 / z),
+                        abs(dm - 1.997050 / z),
+                        abs(dm - 1.997954 / z),
+                        abs(dm - 2.004245 / z),
+                        abs(dm - (2.0 * C13_DELTA) / z),
+                    )
+                else:
+                    continue
+                rank = (-abs(v_rt - apices[u]), -dm_err, heights[u], -root_idx)
+                if best_cand is None or rank > best_cand[0]:
+                    best_cand = (rank, root_idx, step_v, z, u)
+            if best_cand is None:
+                continue
+            _, root_idx, step_v, z, parent_u = best_cand
+            n_pos = 0
+            if (
+                fv.scan_count > 0
+                and fv.trace is not None
+                and len(fv.trace) > 0
+                and features[parent_u].trace is not None
+            ):
+                pu_tr = features[parent_u].trace
+                _, iu, iv = np.intersect1d(
+                    pu_tr[:, 1], fv.trace[:, 1], assume_unique=True, return_indices=True
+                )
+                n_pos = int(np.count_nonzero((pu_tr[iu, 0] > 0) & (fv.trace[iv, 0] > 0)))
+            target_mz = masses[root_idx] + step_v * (C13_DELTA / z)
+            envelopes.setdefault(root_idx, []).append((v, step_v, z, None, n_pos, target_mz))
+            iso_child_root[v] = root_idx
+            charge_of[v] = z
+            charge_of.setdefault(root_idx, z)
+
     return envelopes, iso_child_root, charge_of
 
 
@@ -594,7 +710,9 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
                     relation="isotope",
                     status="assigned",
                     isotope_state=f"M+{step_k}",
-                    correlation=float(corr),
+                    correlation=(
+                        None if corr is None or not math.isfinite(corr) else float(corr)
+                    ),
                     shared_scans=int(n_pos),
                     mass_error_ppm=float((masses[child_idx] - target_mz) / target_mz * 1e6),
                 )
@@ -793,6 +911,18 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
                 count, correlation = _positive_correlation(f.trace[:, 0], y)
             else:
                 count, correlation = trace_correlation(f.trace, np.column_stack((y, times)))
+            g_cand = features[child]
+            if (
+                (f.feature_origin == "ms2_seeded" or g_cand.feature_origin == "ms2_seeded")
+                and g_cand.trace is not None
+                and len(g_cand.trace) >= 3
+                and len(f.trace) >= 3
+            ):
+                t_cnt, t_corr = trace_correlation(f.trace, g_cand.trace)
+                if t_cnt >= 3 and math.isfinite(t_corr) and (
+                    count < 3 or not math.isfinite(correlation) or t_corr > correlation
+                ):
+                    count, correlation = t_cnt, t_corr
             if count < 3 or not math.isfinite(correlation) or not correlation > config.group_min_correlation:
                 continue
             own(child, anchor)

@@ -17,11 +17,18 @@ from numba import njit
 from .centroid import centroid_profile
 from .features import Feature
 from .gapfill_refinement import _radius, refine_measurement, merge_refined
+from .measurements import gaussian_similarity_and_fwhm, noise_score_at_apex
 from .ms2 import MS2Assignment, apply_ms2_assignments, ineligible_reason
 from .readers import iter_ms1
+from .summary import _has_continuity_core
 from .tuning import config_for
 from .mass_tolerance import mass_radius
-from .noise_regions import profile_baseline_bins, regional_thresholds
+from .noise_regions import (
+    _scan_is_dense,
+    profile_baseline_bins,
+    regional_thresholds,
+    regional_thresholds_with_density,
+)
 
 
 @njit(cache=True, nogil=True)
@@ -53,6 +60,9 @@ class _Measurement:
     retained_values: int = 0
     finalized: bool = False
     noise_references: list = field(default_factory=list)
+    dense_scans: int = 0
+    dense_thresholds: list = field(default_factory=list)
+    has_continuity_core: bool = False
 
 
 def _impute_missing_height(feature, measurement, config):
@@ -77,8 +87,109 @@ def _impute_missing_height(feature, measurement, config):
     # gapfill_status reason and MS2 seed metadata so the placeholder is auditable.
 
 
+def _build_discarded_index(discarded_spans):
+    """Index discarded MS1 bleed/sawtooth spans by polarity for O(log N) lookup."""
+    by_polarity = {}
+    for mz, start, end, polarity in discarded_spans:
+        by_polarity.setdefault(polarity, []).append((float(mz), float(start), float(end)))
+    index = {}
+    for polarity, rows in by_polarity.items():
+        rows.sort(key=lambda item: item[0])
+        index[polarity] = (
+            np.array([r[0] for r in rows], dtype=np.float64),
+            np.array([r[1] for r in rows], dtype=np.float64),
+            np.array([r[2] for r in rows], dtype=np.float64),
+        )
+    return index
+
+
+def _hits_discarded_span(scan, polarity, effective, discarded_index):
+    """Return True when an MS2 precursor sits on an explicitly rejected MS1 bleed/noise span."""
+    if not discarded_index:
+        return False
+    entry = discarded_index.get(polarity)
+    if entry is None and polarity == "unknown" and len(discarded_index) == 1:
+        entry = next(iter(discarded_index.values()))
+    if entry is None:
+        return False
+    masses, starts, ends = entry
+    tol = max(
+        mass_radius(scan.precursor_mz, effective, "ms1"),
+        min(0.025, mass_radius(scan.precursor_mz, effective, "ms2")),
+    )
+    rt_pad = max(float(effective.ms2_rt_tolerance), 1.0)
+    left = int(np.searchsorted(masses, scan.precursor_mz - tol))
+    right = int(np.searchsorted(masses, scan.precursor_mz + tol, side="right"))
+    for idx in range(left, right):
+        if starts[idx] - rt_pad <= scan.rt <= ends[idx] + rt_pad:
+            return True
+    return False
+
+
+def _seeded_prune_reason(feature, measurement, effective, trace_arr=None):
+    """Reject non-chromatographic sawtooth/dense-shot-noise ms2_seeded raw EICs."""
+    if feature.ms1_quant_status != "gap_filled" or feature.scan_count <= 0:
+        return None
+    y = trace_arr[:, 0] if trace_arr is not None and len(trace_arr) > 0 else None
+    t = trace_arr[:, 1] if trace_arr is not None and len(trace_arr) > 0 else None
+    gsim_val = feature.gaussian_similarity
+    nsc_val = feature.noise_score
+    if not measurement.refine and y is not None and len(y) > 0:
+        apex = int(np.argmax(y))
+        if len(y) >= 5:
+            nsc_val = float(noise_score_at_apex(y, apex))
+            gsim_val = float(gaussian_similarity_and_fwhm(t, y, apex)[0])
+        else:
+            nsc_val = 0.0
+            gsim_val = 0.0
+    if (
+        effective.peak_shape_guard
+        and feature.scan_count >= 5
+        and nsc_val is not None
+        and gsim_val is not None
+        and nsc_val > effective.peak_noise_score_limit
+        and gsim_val < 0.50
+    ):
+        return "noisy_ms1_gapfill"
+    if (
+        effective.noise_mode == "adaptive"
+        and effective.noise_estimator == "robust"
+        and measurement.scans > 0
+        and measurement.dense_scans * 2 >= measurement.scans
+    ):
+        thresholds = [row[2] for row in measurement.dense_thresholds if row[2] > 0]
+        if not thresholds:
+            thresholds = [row[2] for row in measurement.noise_references if row[2] > 0]
+        if thresholds:
+            thr = float(np.median(thresholds))
+            height = float(feature.peak_height or 0.0)
+            gsim = float(gsim_val or 0.0)
+            if measurement.refine:
+                if height <= thr and (not measurement.has_continuity_core or gsim < 0.50):
+                    return "noise_floor_ms2_seed"
+            elif y is not None and len(y) > 0:
+                dt = float(np.median(np.diff(t))) if len(t) > 1 else 0.0
+                loc_pad = max(float(effective.ms2_rt_tolerance), 2.0 * dt, 1.0)
+                has_local = bool(np.any(y[np.abs(t - feature.seed_rt_seconds) <= loc_pad] > 0))
+                if not has_local:
+                    return "noise_floor_ms2_seed"
+                has_core = bool(_has_continuity_core(y, 3))
+                if height <= 2.0 * thr and (not has_core or gsim < 0.50):
+                    return "noise_floor_ms2_seed"
+    return None
+
+
 def seed_ms2_features(
-    features, records, assignments, source, config, stats, configs=None, *, scan_source=None
+    features,
+    records,
+    assignments,
+    source,
+    config,
+    stats,
+    configs=None,
+    *,
+    scan_source=None,
+    discarded_spans=None,
 ):
     """Keep existing assignments and measure unmatched precursors on raw MS1.
 
@@ -102,6 +213,7 @@ def seed_ms2_features(
         return assignments
     polarities = stats["ms1_polarities"]
     ms2_polarities = {s.polarity for s in records} - {"unknown"}
+    discarded_index = _build_discarded_index(discarded_spans) if discarded_spans else {}
     measurements = []
     seed_index = []  # Sorted (m/z, feature index); only added features are indexed.
     first_feature = len(features)
@@ -116,6 +228,9 @@ def seed_ms2_features(
         if polarity == "unknown" and len(polarities) == 1:
             polarity = polarities[0]
         effective = config_for(polarity, config, configs)
+        if _hits_discarded_span(scan, polarity, effective, discarded_index):
+            assignments[i] = MS2Assignment(None, "discarded_ms1_noise")
+            continue
         refined = (
             stats.get("parameter_tuning", {}).get("polarities", {}).get(polarity, {}).get("status")
             == "tuned"
@@ -234,7 +349,14 @@ def seed_ms2_features(
                 query_ids = np.fromiter(active, dtype=np.int64, count=len(active))
                 effective = config_for(scan.polarity, config, configs)
                 raw_mz, raw_y = scan.mz, scan.intensity
-                if not scan.centroided and any(measurements[i].refine for i in query_ids):
+                need_centroid = not scan.centroided and (
+                    any(measurements[i].refine for i in query_ids)
+                    or (
+                        effective.noise_mode == "adaptive"
+                        and effective.noise_estimator == "robust"
+                    )
+                )
+                if need_centroid:
                     base_raw = profile_baseline_bins(
                         raw_mz, raw_y, float(effective.noise_window_da)
                     )
@@ -252,13 +374,43 @@ def seed_ms2_features(
                     targets[query_ids],
                     np.array([_radius(targets[i], effective) for i in query_ids]),
                 )
-                thresholds = regional_thresholds(
+                thresholds, scan_dense = regional_thresholds_with_density(
                     scan.mz, scan.intensity, targets[query_ids], effective
                 )
-                for i, value, threshold in zip(query_ids, values, thresholds):
+                dense_thresholds = thresholds
+                if scan.centroided:
+                    is_dense_centroid = bool(scan_dense)
+                elif need_centroid and effective.noise_mode == "adaptive" and effective.noise_estimator == "robust":
+                    is_dense_centroid = bool(
+                        _scan_is_dense(raw_mz, raw_y, float(effective.noise_window_da))
+                    )
+                    if is_dense_centroid:
+                        dense_thresholds = regional_thresholds(
+                            raw_mz, raw_y, targets[query_ids], effective
+                        )
+                else:
+                    is_dense_centroid = False
+                keep_fixed_trace = (
+                    config.group_ions
+                    or effective.peak_shape_guard
+                    or (
+                        effective.noise_mode == "adaptive"
+                        and effective.noise_estimator == "robust"
+                    )
+                )
+                for i, value, threshold, dense_thr in zip(
+                    query_ids, values, thresholds, dense_thresholds
+                ):
                     measurement = measurements[i]
                     feature = features[measurement.feature_index]
                     measurement.scans += 1
+                    if is_dense_centroid:
+                        measurement.dense_scans += 1
+                        insort(
+                            measurement.dense_thresholds,
+                            (abs(scan.rt - feature.seed_rt_seconds), scan.rt, float(dense_thr)),
+                        )
+                        del measurement.dense_thresholds[3:]
                     insort(
                         measurement.noise_references,
                         (abs(scan.rt - feature.seed_rt_seconds), scan.rt, float(threshold)),
@@ -305,15 +457,20 @@ def seed_ms2_features(
                         if value > (feature.peak_height or 0.0):
                             feature.peak_height = float(value)
                             feature.rt_apex_seconds = scan.rt
-                    if config.group_ions:
+                    if keep_fixed_trace:
                         measurement.trace.append((float(value), scan.rt))
+    pruned_reasons = {}
     for measurement in measurements:
         feature = features[measurement.feature_index]
         effective = config_for(feature.polarity, config, configs)
         if measurement.refine:
             finish_refined(measurement)
+            reason = _seeded_prune_reason(feature, measurement, effective)
+            if reason is not None:
+                pruned_reasons[measurement.feature_index] = reason
             continue
         feature.gapfill_mz_radius_da = _radius(feature.mz, effective)
+        trace_arr = None
         if measurement.scans:
             if not np.isfinite(measurement.area):
                 raise ValueError("MS2-seeded MS1 peak area overflow")
@@ -323,10 +480,37 @@ def seed_ms2_features(
                 feature.peak_height if config.quant_method == "peak_height" else feature.peak_area
             )
             feature.ms1_quant_status = "gap_filled" if feature.scan_count else "no_ms1_signal"
-            if config.group_ions:
-                feature.trace = np.asarray(measurement.trace)
+            if measurement.trace:
+                trace_arr = np.asarray(measurement.trace, dtype=np.float64)
+                measurement.trace.clear()
+            if config.group_ions and trace_arr is not None:
+                feature.trace = trace_arr
             _impute_missing_height(feature, measurement, effective)
+            reason = _seeded_prune_reason(feature, measurement, effective, trace_arr)
+            if reason is not None:
+                pruned_reasons[measurement.feature_index] = reason
+    if pruned_reasons:
+        retained = features[:first_feature]
+        remap = {i: i for i in range(first_feature)}
+        for old_idx in range(first_feature, len(features)):
+            if old_idx not in pruned_reasons:
+                remap[old_idx] = len(retained)
+                retained.append(features[old_idx])
+        features[:] = retained
+        assignments = [
+            (
+                MS2Assignment(None, pruned_reasons[a.feature_index])
+                if a.feature_index in pruned_reasons
+                else MS2Assignment(remap[a.feature_index], a.reason)
+                if a.feature_index is not None
+                else a
+            )
+            for a in assignments
+        ]
     assignments = merge_refined(features, assignments, first_feature, config, configs)
+    stats["ms2_seeded_scans"] = sum(
+        1 for a in assignments if a.feature_index is not None and a.reason == "seeded"
+    )
     stats["ms2_seeded_features"] = len(features) - first_feature
     stats["ms2_gapfill_sample_points"] = sum(m.scans for m in measurements)
     stats["ms2_gapfill_status_counts"] = dict(

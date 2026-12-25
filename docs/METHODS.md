@@ -104,7 +104,13 @@ MS2 scans are cleanly recorded under `ms2_skipped_multiprecursor`.
 
 Unmatched non-empty single-precursor MS2 scans create `ms2_seeded` rows
 quantified from raw MS1 (`--no-ms2-seeded-features` disables). Empty MS2 spectra
-(`peak_count == 0`) do not fabricate seeded features. See
+(`peak_count == 0`) do not fabricate seeded features, explicitly discarded MS1
+bleed/sawtooth spans are never resurrected (`discarded_ms1_noise`), and
+sawtooth or dense-carpet sub-noise shot-noise EICs are pruned
+(`noisy_ms1_gapfill`, `noise_floor_ms2_seed`) while preserving genuine weak and
+1-peak small-molecule seeds. When MS1 auto-tuning succeeds with fewer than 20
+MS2 representatives, MS2 tolerances scale from the tuned MS1 envelope
+(`ms1_fallback`) instead of retaining ±0.1 Da. See
 [AUTO_TUNING.md](AUTO_TUNING.md).
 
 ## Ion grouping
@@ -114,7 +120,10 @@ Grouping runs in two stages (see [ION_GROUPING.md](ION_GROUPING.md)):
 1. **Dual-step (`+1/z`, `+2/z`) DAG isotope envelope discovery** across
    `z = 3, 2, 1` with step-by-step topological DP, nuclear mass-defect bounds
    (rejecting `+H2` `+2.01565 Da` even on wide Q-TOF tolerances), fractional
-   `+1/z` requirement for `z > 1`, and `n >= 3` shared positive EIC scans.
+   `+1/z` requirement for `z > 1`, `n >= 3` shared positive EIC scans (with
+   raw-trace fallback for below-noise `ms2_seeded` features), and strictly
+   leaf-only absorption of co-eluting weak (`scan_count < 3`) `ms2_seeded`
+   isotope candidates under MS1-supported parents.
 2. **Batched float64 CSR adduct, `neutral_loss`, and ISF grouping** (active on
    both NumPy 1.x and 2.x), enforcing `n >= 3` shared positive scans (`n < 3`
    returns `NaN`, never `1.0`), strict `frag_mz < anchor.mz - max(0.5, r_ms1)`

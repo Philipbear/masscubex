@@ -360,6 +360,19 @@ def _derive_mass_regions(peaks, selected, ms2, config, polarity, mass_range, upd
                 updates[ppm_key] = min(
                     config.tuning_search_ppm, max(5.0, np.sqrt(2) * relative_error)
                 )
+    if info["status"] == "tuned" and info["ms2_status"] != "tuned":
+        # When MS1 calibrates cleanly but MS2 has too few selected-ion anchors
+        # (e.g., mzXML, blanks, or low-MS2 standards), scale a bounded fallback
+        # from the tuned MS1 envelope instead of retaining the raw 0.1 Da default.
+        updates["ms2_mz_tolerance_da"] = max(
+            updates["mz_tolerance_da"],
+            min(config.tuning_search_da, max(0.01, 2.0 * updates["mz_tolerance_da"])),
+        )
+        updates["ms2_mz_tolerance_ppm"] = max(
+            updates["mz_tolerance_ppm"],
+            min(config.tuning_search_ppm, max(10.0, 2.0 * updates["mz_tolerance_ppm"])),
+        )
+        info["ms2_status"] = "ms1_fallback"
     info["regional_fallback_policy"] = "ppm_envelope_with_absolute_floor"
     info["ms1_fallback_transfer_factor"] = float(np.sqrt(2))
     fallback = {key: updates.get(key, getattr(config, key)) for key in mass_fields}
@@ -367,8 +380,18 @@ def _derive_mass_regions(peaks, selected, ms2, config, polarity, mass_range, upd
     indices = {p: index for index, p in enumerate(union)}
     for regional, record, estimate in zip(pools, records, estimates):
         effective = {**fallback, **estimate}
-        # Sparse MS2 evidence cannot reduce the local MS1-derived minimum.
+        # Sparse MS2 evidence cannot reduce the local MS1-derived minimum, and
+        # an MS1-fallback polarity scales local regional Da/ppm safely as well.
         if record["ms2_status"] != "tuned":
+            if info["ms2_status"] == "ms1_fallback":
+                effective["ms2_mz_tolerance_da"] = max(
+                    effective["ms2_mz_tolerance_da"],
+                    min(config.tuning_search_da, max(0.01, 2.0 * effective["mz_tolerance_da"])),
+                )
+                effective["ms2_mz_tolerance_ppm"] = max(
+                    effective["ms2_mz_tolerance_ppm"],
+                    min(config.tuning_search_ppm, max(10.0, 2.0 * effective["mz_tolerance_ppm"])),
+                )
             for unit in ("da", "ppm"):
                 effective["ms2_mz_tolerance_" + unit] = max(
                     effective["ms2_mz_tolerance_" + unit], effective["mz_tolerance_" + unit]

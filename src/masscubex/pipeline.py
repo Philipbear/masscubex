@@ -103,7 +103,14 @@ class ProcessingResult:
 
 
 def extract_features(
-    scans, config: Config, stats=None, configs=None, spectra=None, *, preprocessor=None
+    scans,
+    config: Config,
+    stats=None,
+    configs=None,
+    spectra=None,
+    *,
+    preprocessor=None,
+    discarded_spans=None,
 ):
     """Yield features from a scan iterator without accumulating completed traces."""
     stats = {} if stats is None else stats
@@ -170,15 +177,25 @@ def extract_features(
             spectra.append(scan.rt, scan.polarity, mz, intensity)
         yield from with_edges(
             tracker.add_features(
-                mz, intensity, threshold, scan.rt, scan.polarity, scan.spectrum_index
+                mz,
+                intensity,
+                threshold,
+                scan.rt,
+                scan.polarity,
+                scan.spectrum_index,
+                discarded_spans=discarded_spans,
             ),
             scan.polarity,
         )
     for polarity, tracker in trackers.items():
-        yield from with_edges(tracker.flush_features(polarity), polarity)
+        yield from with_edges(
+            tracker.flush_features(polarity, discarded_spans=discarded_spans), polarity
+        )
     stats["peak_active_traces"] = sum(t.peak_active_traces for t in trackers.values())
     stats["peak_live_nodes"] = sum(t.peak_live_nodes for t in trackers.values())
     stats["ms1_polarities"] = sorted(trackers)
+    if discarded_spans is not None:
+        stats["discarded_ms1_noise_spans"] = len(discarded_spans)
 
 
 def _nearest_acquisition(times, target):
@@ -397,6 +414,7 @@ def process_file(
                 )
                 timings["adaptive_noise"] = time.perf_counter() - started
                 stream_ms1 = noise_cache.frames
+            discarded_spans = []
             features = _timed_extraction(
                 extract_features(
                     stream_ms1,
@@ -405,6 +423,7 @@ def process_file(
                     tuning.configs,
                     grouping_spectra,
                     preprocessor=noise_cache.preprocess if noise_cache is not None else None,
+                    discarded_spans=discarded_spans,
                 ),
                 timings,
             )
@@ -436,6 +455,7 @@ def process_file(
                         stats,
                         tuning.configs,
                         scan_source=scan_source,
+                        discarded_spans=discarded_spans,
                     )
                     timings["ms2_gapfill"] = time.perf_counter() - started
                 scan_source.release()
