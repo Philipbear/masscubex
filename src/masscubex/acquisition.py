@@ -558,7 +558,13 @@ def inspect_acquisition(path):
     binary arrays are retained, and no internet/CV download is needed at runtime.
     """
     path = Path(path)
-    target = _MetadataTarget(file_format(path))
+    kind = file_format(path)
+    from .native_pipeline import inspect_acquisition_native
+
+    native_info = inspect_acquisition_native(path)
+    if native_info is not None:
+        return native_info
+    target = _MetadataTarget(kind)
     parser = etree.XMLParser(
         target=target,
         resolve_entities=False,

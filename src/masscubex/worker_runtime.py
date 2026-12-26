@@ -7,10 +7,16 @@ published, associated with input data or used to change scientific settings.
 
 
 def initialize(output_format="parquet"):
-    from .pipeline import implementation_id
-    from .features import warmup
+    import os
 
-    warmup()
+    from .native_pipeline import native_available
+    from .pipeline import implementation_id
+
+    os.environ.setdefault("MASSCUBEX_DECODE_THREADS", "1")
+    if not native_available():
+        from .features import warmup
+
+        warmup()
     implementation_id()
     if output_format != "parquet":
         return

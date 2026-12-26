@@ -50,7 +50,8 @@ in fixed half-open 100 Da bins (`[0,100), [100,200), ...`) and is scale-invarian
 - **Dense or tight-spread shot-noise carpets** (identified at scan level by high
   point density `>= 350 pts/100 Da` or median bin `>= 300 pts/100 Da`, or medium
   density `>= 80 pts/100 Da` with tight full-bin upper log-MAD `<= 0.60`; or at
-  bin level by extreme density `>= 600/100 Da`, `>= 25%` floor ties, or flat
+  bin level by extreme density `>= 1500/100 Da`, `>= 600/100 Da` paired with
+  `full_sig <= 0.85` or `>= 10%` floor ties, `>= 25%` floor ties, or flat
   electronic floor `umad <= 0.25`) estimate background via upper-semi-MAD in
   log-intensity on the lower background fraction (`exp(median + sigma * sig)`),
   with iterative 3-sigma linear clipping fallback when floor ties collapse log-MAD.
@@ -58,6 +59,13 @@ in fixed half-open 100 Da bins (`[0,100), [100,200), ...`) and is scale-invarian
   dynamic range) use gentle low-tail moments (`mu + sigma * sd` on the lowest
   `max(5, ceil(0.10*N))` positive intensities), avoiding scan-to-scan threshold
   cliffs during dense biological elution while honoring `--noise-sigma`.
+- **2D EIC persistent background bleed filter** (`eic_bleed_flags`): after MS1
+  trace extraction (when using `adaptive` + `robust` + `peak_shape_guard`), any
+  feature that fails to rise `>= 3×` above its local flanking or global same-`m/z`
+  EIC background is discarded and recorded in `discarded_spans` so MS2 seeding
+  cannot resurrect column bleed. Real peaks riding on top of bleed and closely
+  eluting real isomers are preserved, and the filter operates identically with or
+  without `--no-group-ions`.
 
 Legacy `--noise-estimator low_tail`, `clipped`, and `consistency` (see
 [NOISE_ESTIMATOR_DESIGN.md](NOISE_ESTIMATOR_DESIGN.md)) remain selectable, along
@@ -83,8 +91,13 @@ or physical `--smoothing-seconds`), 3% prominence, `--peak-distance 3` (or
 `--peak-distance-seconds`), a 0.80 valley depth guard, and **non-overlapping
 half-open interior valley splits** (eliminating valley double-counting). With
 `--peak-shape-guard` (default on), smooth multi-isomer EICs (`jitter < 1.0`,
-`median/apex < 0.25`) still segment cleanly, while noisy flat/sawtooth ribbons
-(`noise_score > 3.0` and `gaussian_similarity < 0.50`) are discarded.
+`median/apex < 0.25`) still segment cleanly, noisy sawtooth/flat ribbons
+(`noise_score > 3.0` with `gaussian_similarity < 0.50`, or `noise_score > 6.0`)
+are discarded, apex-SNR hysteresis requires `peak_height >= 2.5 × threshold`
+(relaxed to `>= 1.8 × threshold` for clean Gaussian peaks `gsim >= 0.80`), and
+low/moderate-SNR (`snr < 10.0`) flat boxcars or broken edge stubs (`gsim < 0.35`)
+are rejected while detector-saturated high-SNR peaks and noiseless fixtures
+(`threshold == 0`) are preserved.
 
 Feature `mz` is the intensity-weighted central `m/z` over scans `>= 50%` of apex
 height. `peak_height` and trapezoidal `peak_area` (`intensity * seconds`) retain
@@ -105,13 +118,14 @@ MS2 scans are cleanly recorded under `ms2_skipped_multiprecursor`.
 Unmatched non-empty single-precursor MS2 scans create `ms2_seeded` rows
 quantified from raw MS1 (`--no-ms2-seeded-features` disables). Empty MS2 spectra
 (`peak_count == 0`) do not fabricate seeded features, explicitly discarded MS1
-bleed/sawtooth spans are never resurrected (`discarded_ms1_noise`), and
-sawtooth or dense-carpet sub-noise shot-noise EICs are pruned
-(`noisy_ms1_gapfill`, `noise_floor_ms2_seed`) while preserving genuine weak and
-1-peak small-molecule seeds. When MS1 auto-tuning succeeds with fewer than 20
-MS2 representatives, MS2 tolerances scale from the tuned MS1 envelope
-(`ms1_fallback`) instead of retaining ±0.1 Da. See
-[AUTO_TUNING.md](AUTO_TUNING.md).
+bleed/sawtooth spans are never resurrected (`discarded_ms1_noise`), `fixed_window`
+seeds populate `gaussian_similarity`, `fwhm_seconds`, and `noise_score`, and
+sawtooth or dense-carpet 1–2 scan shot-noise spikes lacking a 3-scan continuity
+core (`core3_level`) are pruned (`noisy_ms1_gapfill`, `noise_floor_ms2_seed`)
+while preserving genuine weak and multi-scan small-molecule seeds. When MS1
+auto-tuning succeeds with fewer than 20 MS2 representatives, MS2 tolerances
+scale from the tuned MS1 envelope (`ms1_fallback`) instead of retaining ±0.1 Da.
+See [AUTO_TUNING.md](AUTO_TUNING.md).
 
 ## Ion grouping
 

@@ -490,14 +490,14 @@ def segmentation_status(enabled, split, guarded):
 def warmup():
     """Compile/load the fixed numerical kernel set once per long-lived worker."""
     from .noise import estimate_noise
-    from .noise_regions import profile_baseline_bins, regional_thresholds
+    from .noise_regions import eic_bleed_flags, profile_baseline_bins, regional_thresholds
     from .centroid import centroid_profile
     from .grouping import warmup_matching, trace_correlation
     from .grouping_spectra import extract_eic
     from .gapfill import eic_intensities
     from .calibration import measure_representative
     from .gapfill_refinement import _eic
-    from .summary import _has_continuity_core, _span_state, maxima
+    from .summary import _core3_level, _has_continuity_core, _span_state, maxima
     from .tuning import competing_peaks
     from .peak_shapes import gaussian_similarity as pilot_gaussian_similarity
     from .upstream_adapter import merge_centroids
@@ -532,10 +532,22 @@ def warmup():
     shape = np.column_stack((np.arange(7), [1, 2, 4, 8, 4, 2, 1])).astype(np.float64)
     _span_state(shape[:, 1], 0, len(shape))
     _has_continuity_core(shape[:, 1], 3)
+    _core3_level(shape[:, 1])
     maxima(shape[:, 1], config)
     points = np.column_stack((mz, intensity))
     points.flags.writeable = False  # Grouping reads a read-only memory map.
     extract_eic(points, np.array([0]), np.array([2]), np.array([0]), 100.0, 0.005)
+    eic_bleed_flags(
+        points,
+        np.array([0], dtype=np.int64),
+        np.array([2], dtype=np.int64),
+        np.array([0.0], dtype=np.float64),
+        np.array([100.0], dtype=np.float64),
+        np.array([0.0], dtype=np.float64),
+        np.array([1.0], dtype=np.float64),
+        np.array([10.0], dtype=np.float64),
+        np.array([0.01], dtype=np.float64),
+    )
     eic_intensities(mz, intensity, mz, np.full(len(mz), 0.01))
     eic_intensities(ro_mz, ro_int, mz, np.full(len(mz), 0.01))
     regional_thresholds(mz, intensity, mz, config)

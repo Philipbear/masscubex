@@ -145,6 +145,32 @@ def _has_continuity_core(y, min_scans):
     return False
 
 
+@njit(cache=True, nogil=True)
+def _core3_level(y):
+    """Highest intensity threshold L for which y >= L contains a 3-of-4 scan core."""
+    n = len(y)
+    if n < 3:
+        return 0.0
+    if n == 3:
+        return min(y[0], min(y[1], y[2]))
+    best = 0.0
+    for i in range(n - 3):
+        a, b, c, d = y[i], y[i + 1], y[i + 2], y[i + 3]
+        # 3rd largest of 4 values = 2nd smallest of 4 values.
+        if a > b:
+            a, b = b, a
+        if c > d:
+            c, d = d, c
+        if a > c:
+            a, c = c, a
+        if b > d:
+            b, d = d, b
+        second_min = b if b < c else c
+        if second_min > best:
+            best = second_min
+    return best
+
+
 def _filter_shallow_valleys(values, peaks, valley_ratio=0.80):
     """Merge adjacent peak candidates whose intervening valley is too shallow."""
     if len(peaks) < 2:
@@ -266,7 +292,7 @@ def summarize_intervals(
         guarded = config.peak_shape_guard and _is_noisy_guard(values, apex_rel, noise, noise_limit)
         # Discard non-chromatographic sawtooth/flat-bleed noise while keeping
         # genuinely bell-shaped broad/tailing metabolites and smooth multi-isomer EICs.
-        if guarded and gsim < 0.50:
+        if guarded and (gsim < 0.50 or noise > 6.0):
             if discarded_spans is not None:
                 discarded_spans.append(
                     (
@@ -277,10 +303,31 @@ def summarize_intervals(
                     )
                 )
             continue
-        mass = _weighted_central_mz(mz_arr[left:right], values, apex_rel)
         height = float(y[apex])
         area = integrated_area_seconds(times, values)
         threshold = float(thresholds[apex])
+        if (
+            config.noise_mode == "adaptive"
+            and config.noise_estimator == "robust"
+            and config.peak_shape_guard
+            and config.min_scans >= 5
+            and threshold > 0.0
+        ):
+            # Reject low/moderate-SNR flat boxcars and broken edge stubs lacking
+            # bell shape (preserving detector-saturated high-SNR peaks and noiseless
+            # synthetic fixtures), and apply apex-SNR hysteresis (keeping gentle
+            # scan-level flanks while requiring apex significance >= 2.5x noise
+            # threshold, relaxed to >= 1.8x for clean bell-shaped peaks gsim >= 0.80).
+            snr = height / threshold
+            if snr < 2.5 and not (snr >= 1.8 and gsim >= 0.80):
+                continue
+            if snr < 10.0 and gsim < 0.35:
+                span = max(1e-6, float(times[-1] - times[0]))
+                flat = area / (height * span) if height > 0.0 else 0.0
+                is_edge = apex_rel == 0 or apex_rel == len(values) - 1
+                if is_edge or flat > 0.78:
+                    continue
+        mass = _weighted_central_mz(mz_arr[left:right], values, apex_rel)
         apex_scan_idx = (
             int(scan_indices[apex])
             if scan_indices is not None and scan_indices[apex] >= 0

@@ -86,17 +86,17 @@ def _robust_region(intensity, width, fraction, minimum, floor, sigma, dense_scan
             ties += 1
     tie_frac = ties / m
     scale_bins = width / 100.0
+    full_sig = 9.9
+    if m >= 20:
+        _, full_sig = _upper_log_mad(pos)
     use_full_bg = (
         (dense_scan and m >= 25)
-        or (m >= 600.0 * scale_bins)
         or (m >= 40 and tie_frac >= 0.25)
+        or (m >= 20 and full_sig <= 0.25)
+        or (m >= 100.0 * scale_bins and full_sig <= 0.55)
+        or (m >= 600.0 * scale_bins and (full_sig <= 0.85 or tie_frac >= 0.10))
+        or (m >= 1500.0 * scale_bins)
     )
-    if not use_full_bg and m >= 20:
-        # Flat electronic / FT background floor or partial-range dense shot-noise
-        # bins (where sparse high-m/z bins dilute scan-wide density) fail low_tail.
-        _, full_sig = _upper_log_mad(pos)
-        if full_sig <= 0.25 or (m >= 100.0 * scale_bins and full_sig <= 0.55):
-            use_full_bg = True
     if use_full_bg:
         k0_sig = max(10, int(np.round(50.0 * scale_bins)))
         f_bg = 1.0 - k0_sig / m
@@ -389,3 +389,125 @@ def regional_thresholds(mz, intensity, targets, config):
     samples when evaluated directly for gap-fill imputation.
     """
     return regional_thresholds_with_density(mz, intensity, targets, config)[0]
+
+
+@njit(cache=True, nogil=True)
+def eic_bleed_flags(points, starts, stops, scan_rts, feat_mz, feat_r0, feat_r1, feat_h, feat_tol):
+    """Flag features that do not rise >=3x above persistent same-m/z EIC background.
+
+    Requires a genuine chromatographic run (>=40 MS1 scans and >=60 s RT span).
+    Uses all-scan medians (including zeros) so closely eluting real isomers do
+    not suppress each other, while fragmented continuous/intermittent background
+    bleeds are suppressed cleanly.
+    """
+    n = len(feat_mz)
+    is_bleed = np.zeros(n, dtype=np.bool_)
+    n_scans = len(scan_rts)
+    if n == 0 or n_scans < 40 or (scan_rts[-1] - scan_rts[0]) < 60.0:
+        return is_bleed
+    total_rt = scan_rts[-1] - scan_rts[0]
+    buf = np.empty(n_scans, dtype=np.float64)
+    for k in range(n):
+        m = feat_mz[k]
+        tol = feat_tol[k]
+        r0, r1 = feat_r0[k], feat_r1[k]
+        h = feat_h[k]
+        span = max(1.0, r1 - r0)
+        w = max(60.0, 3.0 * span)
+        s_lo = np.searchsorted(scan_rts, r0 - w)
+        s_a = np.searchsorted(scan_rts, r0)
+        s_b = np.searchsorted(scan_rts, r1, side="right")
+        s_hi = np.searchsorted(scan_rts, r1 + w, side="right")
+        n_left = s_a - s_lo
+        n_right = s_hi - s_b
+        n_flank = n_left + n_right
+        if n_flank >= 10:
+            p = 0
+            p_left = 0
+            for s in range(s_lo, s_a):
+                a, b = starts[s], stops[s]
+                mz_s = points[a:b, 0]
+                i0 = a + np.searchsorted(mz_s, m - tol)
+                i1 = a + np.searchsorted(mz_s, m + tol, side="right")
+                mx = 0.0
+                for j in range(i0, i1):
+                    v = points[j, 1]
+                    if v > mx:
+                        mx = v
+                if mx > 0.0:
+                    buf[p] = mx
+                    p += 1
+                    p_left += 1
+            p_right = 0
+            for s in range(s_b, s_hi):
+                a, b = starts[s], stops[s]
+                mz_s = points[a:b, 0]
+                i0 = a + np.searchsorted(mz_s, m - tol)
+                i1 = a + np.searchsorted(mz_s, m + tol, side="right")
+                mx = 0.0
+                for j in range(i0, i1):
+                    v = points[j, 1]
+                    if v > mx:
+                        mx = v
+                if mx > 0.0:
+                    buf[p] = mx
+                    p += 1
+                    p_right += 1
+            if p > 0:
+                sub = np.sort(buf[:p])
+                z = n_flank - p
+                mid = n_flank // 2
+                f_med_all = sub[mid - z] if mid >= z else 0.0
+                if f_med_all > 0.0 and h < 3.0 * f_med_all:
+                    is_bleed[k] = True
+                    continue
+                l_occ = (
+                    p_left / n_left
+                    if n_left >= 5
+                    else (p_right / n_right if n_right >= 5 else 0.0)
+                )
+                r_occ = p_right / n_right if n_right >= 5 else l_occ
+                if min(l_occ, r_occ) >= 0.35 and h < 3.0 * sub[p // 2]:
+                    is_bleed[k] = True
+                    continue
+        # Global outside-peak persistent/intermittent bleed check (bounded <= 400 scans).
+        step = max(1, n_scans // 400)
+        gp = 0
+        checked = 0
+        first_rt = -1.0
+        last_rt = -1.0
+        for s in range(0, n_scans, step):
+            if s_a <= s < s_b:
+                continue
+            checked += 1
+            a, b = starts[s], stops[s]
+            mz_s = points[a:b, 0]
+            i0 = a + np.searchsorted(mz_s, m - tol)
+            i1 = a + np.searchsorted(mz_s, m + tol, side="right")
+            mx = 0.0
+            for j in range(i0, i1):
+                v = points[j, 1]
+                if v > mx:
+                    mx = v
+            if mx > 0.0:
+                buf[gp] = mx
+                gp += 1
+                rt_s = scan_rts[s]
+                if first_rt < 0.0:
+                    first_rt = rt_s
+                last_rt = rt_s
+        if checked >= 20 and gp > 0:
+            sub = np.sort(buf[:gp])
+            z = checked - gp
+            mid = checked // 2
+            g_med_all = sub[mid - z] if mid >= z else 0.0
+            if g_med_all > 0.0 and h < 3.0 * g_med_all:
+                is_bleed[k] = True
+                continue
+            if (
+                gp / checked >= 0.20
+                and (last_rt - first_rt) / total_rt >= 0.40
+                and h < 3.0 * sub[gp // 2]
+            ):
+                is_bleed[k] = True
+    return is_bleed

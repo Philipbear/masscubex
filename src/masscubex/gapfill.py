@@ -20,7 +20,7 @@ from .gapfill_refinement import _radius, refine_measurement, merge_refined
 from .measurements import gaussian_similarity_and_fwhm, noise_score_at_apex
 from .ms2 import MS2Assignment, apply_ms2_assignments, ineligible_reason
 from .readers import iter_ms1
-from .summary import _has_continuity_core, _is_noisy_guard
+from .summary import _core3_level, _has_continuity_core, _is_noisy_guard
 from .tuning import config_for
 from .mass_tolerance import mass_radius
 from .noise_regions import (
@@ -62,6 +62,7 @@ class _Measurement:
     dense_scans: int = 0
     dense_thresholds: list = field(default_factory=list)
     has_continuity_core: bool = False
+    core3_level: float = 0.0
     noisy_guard: bool = False
     jagged_dense: bool = False
 
@@ -159,18 +160,25 @@ def _seeded_prune_reason(feature, measurement, effective, trace_arr=None):
     jagged_dense = measurement.jagged_dense
     if not measurement.refine and y is not None and len(y) > 0:
         apex = int(np.argmax(y))
+        if len(y) >= 2:
+            gs_val, fwhm_val = gaussian_similarity_and_fwhm(t, y, apex)
+            gsim_val = float(gs_val)
+            feature.gaussian_similarity = gsim_val
+            feature.fwhm_seconds = float(fwhm_val)
         if len(y) >= 5:
             nsc_val = float(noise_score_at_apex(y, apex))
-            gsim_val = float(gaussian_similarity_and_fwhm(t, y, apex)[0])
+            feature.noise_score = nsc_val
             noisy_guard = bool(
                 _is_noisy_guard(y, apex, nsc_val, effective.peak_noise_score_limit)
             )
             jagged_dense = bool(_is_noisy_guard(y, apex, nsc_val, 1.5))
         else:
             nsc_val = 0.0
-            gsim_val = 0.0
+            feature.noise_score = 0.0
+            gsim_val = gsim_val if gsim_val is not None else 0.0
             noisy_guard = False
             jagged_dense = False
+        measurement.core3_level = float(_core3_level(y))
     # On dense carpets, a 1-scan random spike atop jagged noise yields gsim ~0.50-0.68
     # by collapsing the fitted Gaussian to a delta spike; require >= 0.70 when noisy_guard fires.
     gsim_guard_limit = 0.70 if is_dense_carpet else 0.50
@@ -190,8 +198,12 @@ def _seeded_prune_reason(feature, measurement, effective, trace_arr=None):
             thr = float(np.median(thresholds))
             height = float(feature.peak_height or 0.0)
             gsim = float(gsim_val or 0.0)
+            core3 = float(measurement.core3_level)
+            sig_core_ok = core3 >= max(0.45 * thr, 0.30 * height)
             if measurement.refine:
                 if not measurement.has_continuity_core and height <= 2.0 * thr:
+                    return "noise_floor_ms2_seed"
+                if height <= 2.5 * thr and not sig_core_ok:
                     return "noise_floor_ms2_seed"
                 if height <= thr and (gsim < 0.50 or (jagged_dense and gsim < 0.75)):
                     return "noise_floor_ms2_seed"
@@ -202,8 +214,11 @@ def _seeded_prune_reason(feature, measurement, effective, trace_arr=None):
                 if not has_local:
                     return "noise_floor_ms2_seed"
                 has_core = bool(_has_continuity_core(y, 3))
-                if height <= 2.0 * thr and (
-                    not has_core or gsim < 0.50 or (jagged_dense and gsim < 0.75)
+                if height <= 2.5 * thr and (
+                    not has_core
+                    or not sig_core_ok
+                    or gsim < 0.50
+                    or (jagged_dense and gsim < 0.75)
                 ):
                     return "noise_floor_ms2_seed"
     return None

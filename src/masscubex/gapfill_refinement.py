@@ -9,7 +9,7 @@ from scipy.signal import find_peaks
 
 from .ms2 import MS2Assignment
 from .measurements import gaussian_similarity_and_fwhm, noise_score_at_apex
-from .summary import _has_continuity_core, _is_noisy_guard
+from .summary import _core3_level, _has_continuity_core, _is_noisy_guard
 from .tuning import config_for
 from .mass_tolerance import mass_radius
 
@@ -142,6 +142,7 @@ def refine_measurement(feature, measurement, config):
     feature.fwhm_seconds = float(fwhm)
     feature.noise_score = float(noise_score_at_apex(y, apex))
     measurement.has_continuity_core = bool(_has_continuity_core(y, 3))
+    measurement.core3_level = float(_core3_level(y))
     measurement.noisy_guard = bool(
         _is_noisy_guard(y, apex, feature.noise_score, config.peak_noise_score_limit)
     )

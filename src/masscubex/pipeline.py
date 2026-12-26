@@ -18,6 +18,8 @@ from . import __version__
 from .acquisition import inspect_acquisition
 from .config import Config
 from .features import TraceTracker
+from .mass_tolerance import mass_radius
+from .noise_regions import eic_bleed_flags
 from .output import (
     FEATURE_COLUMNS,
     OUTPUT_PRECISION,
@@ -35,6 +37,15 @@ from .tuning import calibrate_file, config_for
 
 SCHEMA_VERSION = TABLE_SCHEMA_VERSION
 TSV_COLUMNS = FEATURE_COLUMNS  # Compatibility for table readers and existing audits.
+
+# Keep original Python hook identities so monkeypatched fault-injection/unit tests
+# automatically run through the patched Python seams instead of bypassing them.
+_ORIG_CALIBRATE_FILE = calibrate_file
+_ORIG_WRITE_FEATURES = write_features
+_ORIG_SCAN_SOURCE_MS1 = ScanSource.ms1
+_ORIG_SCAN_SOURCE_SCANS = ScanSource.scans
+_ORIG_INSPECT_ACQUISITION = inspect_acquisition
+_ORIG_RESOLVE_MS2_FILTER = resolve_ms2_filter
 
 
 @lru_cache(maxsize=1)
@@ -78,8 +89,24 @@ def implementation_id():
         "grouping_queries.py",
         "grouping_spectra.py",
         "output.py",
+        "native_pipeline.py",
     ):
         digest.update(Path(__file__).with_name(name).read_bytes())
+    native_dir = Path(__file__).with_name("_native")
+    if native_dir.is_dir():
+        for src_name in (
+            "common.hpp",
+            "xml_reader.hpp",
+            "xml_reader.cpp",
+            "core_ops.hpp",
+            "core_ops.cpp",
+            "ms2_grouping.hpp",
+            "ms2_grouping.cpp",
+            "module.cpp",
+        ):
+            src_path = native_dir / src_name
+            if src_path.is_file():
+                digest.update(src_path.read_bytes())
     dependencies = {name: version(name) for name in ("numpy", "numba", "scipy", "lxml", "pyarrow")}
     # Optional decoding can affect rounding, so it belongs in provenance too.
     try:
@@ -198,6 +225,43 @@ def extract_features(
         stats["discarded_ms1_noise_spans"] = len(discarded_spans)
 
 
+def _filter_eic_bleed(features, spectra, config, configs, discarded_spans, stats):
+    """Remove MS1 features that do not rise >=3x above persistent same-m/z EIC background."""
+    if not features or spectra is None:
+        return features
+    import numpy as np
+
+    spectra.finish()
+    by_pol = {}
+    for idx, feat in enumerate(features):
+        by_pol.setdefault(feat.polarity, []).append(idx)
+    drop = set()
+    for pol, idxs in by_pol.items():
+        if pol not in spectra.scans:
+            continue
+        scan_rts, starts, stops = spectra.scans[pol]
+        if len(scan_rts) < 40 or (scan_rts[-1] - scan_rts[0]) < 60.0:
+            continue
+        eff = config_for(pol, config, configs)
+        fmz = np.array([features[i].mz for i in idxs], dtype=np.float64)
+        fr0 = np.array([features[i].rt_start_seconds for i in idxs], dtype=np.float64)
+        fr1 = np.array([features[i].rt_end_seconds for i in idxs], dtype=np.float64)
+        fh = np.array([features[i].peak_height or 0.0 for i in idxs], dtype=np.float64)
+        ftol = np.array([mass_radius(float(m), eff, "ms1") for m in fmz], dtype=np.float64)
+        bleed = eic_bleed_flags(spectra.points, starts, stops, scan_rts, fmz, fr0, fr1, fh, ftol)
+        for pos, is_b in enumerate(bleed):
+            if is_b:
+                i = idxs[pos]
+                drop.add(i)
+                f = features[i]
+                discarded_spans.append((f.mz, f.rt_start_seconds, f.rt_end_seconds, pol))
+    if not drop:
+        return features
+    stats["discarded_ms1_bleed_features"] = len(drop)
+    stats["discarded_ms1_noise_spans"] = len(discarded_spans)
+    return [f for i, f in enumerate(features) if i not in drop]
+
+
 def _nearest_acquisition(times, target):
     """Locate an original acquisition after the minutes/seconds roundtrip."""
     after = min(bisect_left(times, target), len(times) - 1)
@@ -298,6 +362,7 @@ def process_file(
         ) from error
     temporary = []
     grouping_spectra = None
+    fused_cap = None
     try:
         with os.fdopen(fd, "w") as stream:
             json.dump(
@@ -322,9 +387,43 @@ def process_file(
                     skip_reason="already_complete",
                     acquisition=metadata.get("acquisition"),
                 )
-        started = time.perf_counter()
-        acquisition = inspect_acquisition(source)
-        inspection_seconds = time.perf_counter() - started
+        from .native_pipeline import (
+            can_use_native,
+            read_and_inspect_native,
+            release_decoded_native,
+            run_native_pipeline,
+            run_native_pipeline_from_decoded,
+        )
+
+        hooks_unpatched = (
+            calibrate_file is _ORIG_CALIBRATE_FILE
+            and write_features is _ORIG_WRITE_FEATURES
+            and ScanSource.ms1 is _ORIG_SCAN_SOURCE_MS1
+            and ScanSource.scans is _ORIG_SCAN_SOURCE_SCANS
+        )
+        can_fuse = (
+            hooks_unpatched
+            and inspect_acquisition is _ORIG_INSPECT_ACQUISITION
+            and resolve_ms2_filter is _ORIG_RESOLVE_MS2_FILTER
+            and can_use_native(config)
+            and not ((output.exists() or metadata_path.exists()) and not (overwrite or resume))
+        )
+        fused_read_error = None
+        fused_read_seconds = 0.0
+        fused = (
+            read_and_inspect_native(
+                source, resolve_ms2_filter(source, config), temp_dir=output.parent
+            )
+            if can_fuse
+            else None
+        )
+        if fused is not None:
+            acquisition, fused_cap, fused_read_error, fused_read_seconds = fused
+            inspection_seconds = 0.0
+        else:
+            started = time.perf_counter()
+            acquisition = inspect_acquisition(source)
+            inspection_seconds = time.perf_counter() - started
         if signature != _signature(source):
             raise RuntimeError(f"Input changed during acquisition inspection: {source}")
         if acquisition.mode == "chromatogram_only":
@@ -355,6 +454,8 @@ def process_file(
                 raise ValueError(f"DIA acquisition: {source}: {'; '.join(acquisition.evidence)}")
         if (output.exists() or metadata_path.exists()) and not (overwrite or resume):
             raise FileExistsError(f"Output exists: {output}; use resume=True or overwrite=True")
+        if fused_read_error is not None:
+            raise ValueError(f"{source}: {fused_read_error}")
         started = time.perf_counter()
         # Broad-window fragments do not identify individual MS1 precursors.
         # Apply one conservative policy to the entire file, including mixed
@@ -365,22 +466,6 @@ def process_file(
             else config
         )
         runtime_config = resolve_ms2_filter(source, acquisition_config)
-        scan_source = ScanSource(source, runtime_config)
-        tuning = calibrate_file(source, runtime_config, scan_source=scan_source)
-        timings = {
-            "acquisition_inspection": inspection_seconds,
-            "calibration": time.perf_counter() - started,
-        }
-        stats = {
-            "acquisition": acquisition.to_dict(),
-            "parameter_tuning": tuning.diagnostics,
-            "timings_seconds": timings,
-            "scan_cache": scan_source.stats,
-            "ms2_processing_enabled": runtime_config.associate_ms2,
-            "ms2_min_intensity_used": (
-                runtime_config.ms2_min_intensity if runtime_config.associate_ms2 else None
-            ),
-        }
         with tempfile.NamedTemporaryFile(
             mode="wb",
             dir=output.parent,
@@ -390,100 +475,173 @@ def process_file(
         ) as stream:
             temp_table = Path(stream.name)
             temporary.append(temp_table)
-        with closing(scan_source.scans()) as scans, ExitStack() as preprocessing:
-            if runtime_config.group_ions:
-                from .grouping_spectra import GroupingSpectra
 
-                grouping_spectra = GroupingSpectra(output.parent, dtype="float64")
-            collector = MS2Collector(runtime_config, tuning.configs)
-            stream_ms1 = collector.ms1_stream(scans) if runtime_config.associate_ms2 else scans
-            noise_cache = None
-            if (
-                runtime_config.noise_mode == "adaptive"
-                and runtime_config.noise_estimator == "consistency"
-            ):
-                from .consistency_cache import ConsistencyCache
-
-                started = time.perf_counter()
-                noise_cache = preprocessing.enter_context(ConsistencyCache(output.parent))
-                noise_cache.build(
-                    stream_ms1,
-                    collector.noise_records if collector.noise_records is not None else [],
-                    runtime_config,
-                    tuning.configs,
-                )
-                timings["adaptive_noise"] = time.perf_counter() - started
-                stream_ms1 = noise_cache.frames
-            discarded_spans = []
-            features = _timed_extraction(
-                extract_features(
-                    stream_ms1,
-                    runtime_config,
-                    stats,
-                    tuning.configs,
-                    grouping_spectra,
-                    preprocessor=noise_cache.preprocess if noise_cache is not None else None,
-                    discarded_spans=discarded_spans,
+        if fused_cap is not None:
+            cap_to_run = fused_cap
+            fused_cap = None
+            native_result = run_native_pipeline_from_decoded(
+                cap_to_run,
+                fused_read_seconds,
+                temp_table,
+                output_format,
+                runtime_config,
+            )
+        elif hooks_unpatched and can_use_native(runtime_config):
+            native_result = run_native_pipeline(
+                source,
+                temp_table,
+                output_format,
+                runtime_config,
+                temp_dir=output.parent,
+            )
+        else:
+            native_result = None
+        if native_result is not None:
+            count, tuning, native_stats, native_timings, scan_cache_stats = native_result
+            timings = {"acquisition_inspection": inspection_seconds, **native_timings}
+            stats = {
+                "acquisition": acquisition.to_dict(),
+                "parameter_tuning": tuning.diagnostics,
+                "timings_seconds": timings,
+                "scan_cache": scan_cache_stats,
+                "ms2_processing_enabled": runtime_config.associate_ms2,
+                "ms2_min_intensity_used": (
+                    runtime_config.ms2_min_intensity if runtime_config.associate_ms2 else None
                 ),
-                timings,
+                **native_stats,
+            }
+        else:
+            scan_source = ScanSource(source, runtime_config)
+            tuning = calibrate_file(source, runtime_config, scan_source=scan_source)
+            timings = {
+                "acquisition_inspection": inspection_seconds,
+                "calibration": time.perf_counter() - started,
+            }
+            stats = {
+                "acquisition": acquisition.to_dict(),
+                "parameter_tuning": tuning.diagnostics,
+                "timings_seconds": timings,
+                "scan_cache": scan_source.stats,
+                "ms2_processing_enabled": runtime_config.associate_ms2,
+                "ms2_min_intensity_used": (
+                    runtime_config.ms2_min_intensity if runtime_config.associate_ms2 else None
+                ),
+            }
+            need_eic_bleed = (
+                runtime_config.noise_mode == "adaptive"
+                and runtime_config.noise_estimator == "robust"
+                and runtime_config.peak_shape_guard
             )
-            features = list(features)
-            if noise_cache is not None:
-                noise_cache.apply_stats(stats)
-                preprocessing.close()
-            # Upstream sorts parent traces by apex m/z before segmentation,
-            # then sorts the resulting features by apex m/z again.
-            features.sort(key=lambda f: (f.mz, f._parent_mz))
-            if runtime_config.associate_ms2 or runtime_config.group_ions:
-                # Compact summaries resolve overlaps globally; full MS1 spectra
-                # remain streamed. The no-MS2/no-grouping path writes lazily.
-                if runtime_config.associate_ms2:
-                    from .gapfill import seed_ms2_features
+            with closing(scan_source.scans()) as scans, ExitStack() as preprocessing:
+                if runtime_config.group_ions or need_eic_bleed:
+                    from .grouping_spectra import GroupingSpectra
+
+                    grouping_spectra = GroupingSpectra(output.parent, dtype="float64")
+                collector = MS2Collector(runtime_config, tuning.configs)
+                stream_ms1 = collector.ms1_stream(scans) if runtime_config.associate_ms2 else scans
+                noise_cache = None
+                if (
+                    runtime_config.noise_mode == "adaptive"
+                    and runtime_config.noise_estimator == "consistency"
+                ):
+                    from .consistency_cache import ConsistencyCache
 
                     started = time.perf_counter()
-                    assignments = associate_ms2(
-                        features, collector.records, runtime_config, stats, tuning.configs
+                    noise_cache = preprocessing.enter_context(ConsistencyCache(output.parent))
+                    noise_cache.build(
+                        stream_ms1,
+                        collector.noise_records if collector.noise_records is not None else [],
+                        runtime_config,
+                        tuning.configs,
                     )
-                    timings["ms2_association"] = time.perf_counter() - started
-                    started = time.perf_counter()
-                    seed_ms2_features(
-                        features,
-                        collector.records,
-                        assignments,
-                        source,
+                    timings["adaptive_noise"] = time.perf_counter() - started
+                    stream_ms1 = noise_cache.frames
+                discarded_spans = []
+                features = _timed_extraction(
+                    extract_features(
+                        stream_ms1,
                         runtime_config,
                         stats,
                         tuning.configs,
-                        scan_source=scan_source,
+                        grouping_spectra,
+                        preprocessor=noise_cache.preprocess if noise_cache is not None else None,
                         discarded_spans=discarded_spans,
-                    )
-                    timings["ms2_gapfill"] = time.perf_counter() - started
-                scan_source.release()
-                if runtime_config.group_ions:
-                    from .grouping import group_ions
-
+                    ),
+                    timings,
+                )
+                features = list(features)
+                if need_eic_bleed:
                     started = time.perf_counter()
-                    group_ions(
+                    features = _filter_eic_bleed(
                         features,
-                        collector.records,
+                        grouping_spectra,
                         runtime_config,
-                        stats,
                         tuning.configs,
-                        spectra=grouping_spectra,
+                        discarded_spans,
+                        stats,
                     )
-                    timings["ion_grouping"] = time.perf_counter() - started
-                else:
-                    for feature in features:
-                        feature.trace = None
-            extraction_before_write = timings.get("feature_extraction", 0.0)
-            started = time.perf_counter()
-            count = write_features(temp_table, features, output_format, config=runtime_config)
-            timings["table_write"] = (
-                time.perf_counter()
-                - started
-                - timings["feature_extraction"]
-                + extraction_before_write
-            )
+                    timings["feature_extraction"] = (
+                        timings.get("feature_extraction", 0.0) + time.perf_counter() - started
+                    )
+                    if not runtime_config.group_ions and grouping_spectra is not None:
+                        grouping_spectra.close()
+                        grouping_spectra = None
+                if noise_cache is not None:
+                    noise_cache.apply_stats(stats)
+                    preprocessing.close()
+                # Upstream sorts parent traces by apex m/z before segmentation,
+                # then sorts the resulting features by apex m/z again.
+                features.sort(key=lambda f: (f.mz, f._parent_mz))
+                if runtime_config.associate_ms2 or runtime_config.group_ions:
+                    # Compact summaries resolve overlaps globally; full MS1 spectra
+                    # remain streamed. The no-MS2/no-grouping path writes lazily.
+                    if runtime_config.associate_ms2:
+                        from .gapfill import seed_ms2_features
+
+                        started = time.perf_counter()
+                        assignments = associate_ms2(
+                            features, collector.records, runtime_config, stats, tuning.configs
+                        )
+                        timings["ms2_association"] = time.perf_counter() - started
+                        started = time.perf_counter()
+                        seed_ms2_features(
+                            features,
+                            collector.records,
+                            assignments,
+                            source,
+                            runtime_config,
+                            stats,
+                            tuning.configs,
+                            scan_source=scan_source,
+                            discarded_spans=discarded_spans,
+                        )
+                        timings["ms2_gapfill"] = time.perf_counter() - started
+                    scan_source.release()
+                    if runtime_config.group_ions:
+                        from .grouping import group_ions
+
+                        started = time.perf_counter()
+                        group_ions(
+                            features,
+                            collector.records,
+                            runtime_config,
+                            stats,
+                            tuning.configs,
+                            spectra=grouping_spectra,
+                        )
+                        timings["ion_grouping"] = time.perf_counter() - started
+                    else:
+                        for feature in features:
+                            feature.trace = None
+                extraction_before_write = timings.get("feature_extraction", 0.0)
+                started = time.perf_counter()
+                count = write_features(temp_table, features, output_format, config=runtime_config)
+                timings["table_write"] = (
+                    time.perf_counter()
+                    - started
+                    - timings["feature_extraction"]
+                    + extraction_before_write
+                )
         if acquisition.is_dia and not stats["ms1_scans"]:
             raise ValueError(f"DIA MS1-only extraction requires MS1 scans: {source}")
         if not stats["ms1_scans"] and not count:
@@ -570,6 +728,8 @@ def process_file(
             acquisition=acquisition.to_dict(),
         )
     finally:
+        if fused_cap is not None:
+            release_decoded_native(fused_cap)
         if grouping_spectra is not None:
             grouping_spectra.close()
         for path in temporary:

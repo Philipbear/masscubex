@@ -35,10 +35,11 @@ extraction attempts (`--worker-recycle-files N`, or `0` to disable).
 
 ## Scientific defaults
 
-| Setting | v0.18.0 Default |
+| Setting | v0.19.0 Default |
 | --- | --- |
+| Execution engine | Optional compiled C++17 native engine (`masscubex._native`, bit-for-bit identical) with automatic pure-Python/Numba fallback (`MASSCUBEX_PURE_PYTHON=1`) |
 | Scan precision | Full `float64` m/z and intensities |
-| MS1 noise | `--noise-estimator robust`, `--noise-sigma 3.5` in fixed 100 Da bins (adapts between sparse Orbitrap and dense/tight Q-TOF/profile shot-noise carpets) |
+| MS1 noise | `--noise-estimator robust`, `--noise-sigma 3.5` in fixed 100 Da bins + 2D EIC persistent background bleed filter + apex-SNR hysteresis (`2.5×`, or `1.8×` when `gsim >= 0.80`) |
 | Unlabelled MS1 mode | `--infer-ms1-representation` on (infers profile vs centroid file-wide) |
 | Trace tolerance | Auto-tuned by polarity and m/z region (`max(Da, m/z × ppm × 1e−6)`); untuned fallback ±0.01 Da |
 | Trace gaps | `max_gap_scans=3` plus auto-tuned physical `max_gap_seconds` |

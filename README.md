@@ -18,12 +18,17 @@ cd masscubex
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
-masscubex warmup
 ```
 
-On Windows, activate with `.venv\Scripts\activate`. Built-in Numba/NumPy MS-Numpress
-(`linear`, `pic`, `slof`) decoders work out of the box without external C++ extensions;
-see the [installation guide](docs/USAGE.md#optional-numpress-decoder).
+On Linux and macOS, `pip install` automatically compiles the optional native
+C++17 accelerator extension (`masscubex._native`) when a C++17 compiler and
+`zlib` headers are available, delivering 10–17× speedup over the pure-Python/Numba
+engine with bit-for-bit identical output. If no C++ toolchain is available (or on
+Windows, or when `MASSCUBEX_PURE_PYTHON=1` is set), MassCubeX transparently falls
+back to its built-in pure-Python/Numba engine (`masscubex warmup` pre-compiles
+Numba kernels for the fallback path). Built-in MS-Numpress (`linear`, `pic`,
+`slof`) decoders work out of the box in both engines; see the
+[installation guide](docs/USAGE.md#built-in-ms-numpress-decoding).
 
 ## Command-line usage
 
@@ -78,10 +83,14 @@ exceptional MS/MS identifier lookups.
 
 ### Noise, grouping and saved parameters
 
-The default MS1 noise estimator (`--noise-estimator robust`, `--noise-sigma 3.5`)
-is scale-invariant and adapts automatically between sparse vendor-thresholded
-spectra (e.g., Orbitrap FTMS) and dense shot-noise spectra (e.g., Q-TOF,
-profile, or floor-tied blanks) in fixed 100 Da bins. Legacy `--noise-estimator
+The default MS1 noise pipeline (`--noise-estimator robust`, `--noise-sigma 3.5`,
+`--peak-shape-guard`) is scale-invariant and adapts automatically between sparse
+vendor-thresholded spectra (e.g., Orbitrap FTMS) and dense shot-noise spectra
+(e.g., Q-TOF, profile, or floor-tied blanks) in fixed 100 Da bins, paired with a
+2D EIC persistent background bleed filter, apex-SNR hysteresis, and dense-carpet
+MS2-seed pruning so normal solvent blanks stay compact (`< 3,000` features across
+Orbitrap, Q-TOF, timsTOF/IMS, and profile blanks) without sacrificing true
+biological peaks or halogen isotope envelopes. Legacy `--noise-estimator
 low_tail`, `clipped`, and `consistency` estimators remain available:
 
 ```bash
@@ -120,18 +129,41 @@ masscubex extract --retry-errors features/reports/RUN_ID/errors.tsv -o features 
 
 ## Speed
 
-On five centroid mzXML files on an Apple M2 Max, matched extraction was
-**16.6× faster with adaptive MS1 noise** and **5.0× with fixed intensity floors**
-than MassCube 1.2.22. Calibration, profile centroiding and MS/MS seeding were
-disabled for these comparisons; speed depends on input and settings.
+With the compiled C++17 native engine (`v0.19.0`, single-pass fused XML
+inspection + parallel decode + inline profile centroiding + block-pooled trace
+tracking), measured end-to-end on real public LC-MS datasets (Ubuntu Linux
+server, GCC 14.3, Python 3.12):
+
+- **Single file vs upstream MassCube 1.2.22** (matched settings, even with
+  upstream accelerated by MassCubeX's `lxml` reader and Numba noise):
+  **40.4×–48.6× faster** on 1 thread and **48.2×–56.8× faster** on 8 threads
+  (`0.43–0.69 s/file` vs `23.5–34.8 s/file` on Orbitrap DDA files; full default
+  pipeline with auto-tuning, 2D bleed filtering, MS2 seeding, and DAG grouping
+  runs in `0.59–0.79 s/file`).
+- **Single file vs pure-Python/Numba MassCubeX**: **10.4×–16.5× faster** with
+  zero-diff row-for-row parity (verified across Orbitrap, Q-TOF, timsTOF/IM, and
+  profile mzML/mzXML files).
+- **Multi-worker batch** (`--workers 32` across 64 Orbitrap `.mzML` files,
+  1.71 GiB total): **9.90 s** matched (`0.155 s/file`, `173 MB/s`, **~215×**
+  throughput vs single-worker boosted upstream) and **10.36 s** with full
+  defaults (`0.162 s/file`, `165 MB/s`).
+- **Large multi-gigabyte files** (8 threads): 10.8 GiB / 1.26B-point profile
+  mzML in **30.9 s** (`350 MB/s`, 0 bytes spilled to disk), 12.5 GiB / 1.42B-point
+  profile mzML in **42.5 s** (`294 MB/s`, 0 bytes spilled), and 4.05 GiB /
+  1.27M-spectrum IM+PASEF mzML in **61.0 s** (`11.0×–16.7×` faster than v0.18.0).
+
+Set `MASSCUBEX_DECODE_THREADS=N` to tune single-file parallelism (default up to
+8; automatically pinned to 1 per worker in multi-worker batches) or
+`MASSCUBEX_PURE_PYTHON=1` to force the pure-Python/Numba reference path.
 
 ## Methods and license
 
-As of v0.18.0, MassCubeX uses native `float64` preprocessing, scale-invariant
-robust MS1 noise estimation, weighted-`m/z` tracing with physical gap limits,
-non-overlapping valley segmentation with smooth multi-isomer preservation,
-MAP MS/MS association, and dual-step (`+1/z`, `+2/z`) DAG isotope/adduct/ISF
-grouping. See [algorithm changes](docs/UPSTREAM_COMPARISON.md).
+As of v0.19.0, MassCubeX pairs native `float64` preprocessing, universal 2D
+noise & column-bleed filtering, apex-SNR hysteresis, weighted-`m/z` tracing with
+physical gap limits, non-overlapping valley segmentation, MAP MS/MS association,
+and dual-step (`+1/z`, `+2/z`) DAG isotope/adduct/ISF grouping with an optional
+bit-for-bit identical C++17 native engine. See
+[algorithm changes](docs/UPSTREAM_COMPARISON.md).
 
 [CLI reference](docs/USAGE.md) · [Methods](docs/METHODS.md) ·
 [Calibration](docs/AUTO_TUNING.md) · [Ion grouping](docs/ION_GROUPING.md) ·

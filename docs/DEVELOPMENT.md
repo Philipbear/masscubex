@@ -32,6 +32,10 @@ Windows with Python 3.10–3.13.
   measure unmatched precursors.
 - `grouping*.py` implement inherited isotope, adduct and source-fragment assignments.
 - `output.py` selects per-file columns and writes rounded TSV/Parquet tables.
+- `native_pipeline.py` and `_native/` (`xml_reader`, `core_ops`, `ms2_grouping`,
+  `module`) provide the optional bit-for-bit identical C++17 native engine
+  (`MASSCUBEX_PURE_PYTHON=1` forces pure-Python/Numba execution;
+  `MASSCUBEX_DECODE_THREADS=N` sets single-file thread count).
 
 ## Numerical and publication rules
 
