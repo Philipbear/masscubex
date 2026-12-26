@@ -314,9 +314,10 @@ static mcx::ReadOptions parse_read_options(PyObject* opts_dict) {
     opts.profile_gap_factor = dict_get_double(opts_dict, "profile_gap_factor", 4.0);
     opts.isf_min_relative_intensity = dict_get_double(opts_dict, "isf_min_relative_intensity", 0.0);
     opts.isf_max_peaks = dict_get_int(opts_dict, "isf_max_peaks", 0);
+    opts.retain_ms2_peaks = dict_get_bool(opts_dict, "retain_ms2_peaks", true);
     opts.inline_profile_centroid = dict_get_bool(opts_dict, "inline_profile_centroid", false);
     opts.drop_raw_profile_if_no_ms2 = dict_get_bool(opts_dict, "drop_raw_profile_if_no_ms2", true);
-    opts.ms1_spill_bytes = dict_get_size(opts_dict, "ms1_spill_bytes", 256ULL << 20);
+    opts.ms1_spill_bytes = dict_get_size(opts_dict, "ms1_spill_bytes", 64ULL << 20);
     opts.temp_dir = dict_get_str(opts_dict, "temp_dir", "");
     return opts;
 }
@@ -475,6 +476,7 @@ static PyObject* py_release_file(PyObject*, PyObject* args) {
         delete ptr;
         PyCapsule_SetDestructor(cap, nullptr);
         PyCapsule_SetName(cap, "masscubex.DecodedFile.released");
+        mcx::trim_malloc_heap();
     }
     Py_RETURN_NONE;
 }
@@ -487,11 +489,11 @@ static PyObject* py_file_cache_info(PyObject*, PyObject* args) {
     PyObject* d = PyDict_New();
     PyObject* n1 = PyLong_FromSize_t(df->ms1.n_scans());
     PyObject* n2 = PyLong_FromSize_t(df->ms2.size());
-    PyObject* pts = PyLong_FromSize_t(df->ms1.total_points);
+    PyObject* pts = PyLong_FromSize_t(df->ms1.total_points());
     PyDict_SetItemString(d, "ms1_scans", n1);
     PyDict_SetItemString(d, "ms2_scans", n2);
     PyDict_SetItemString(d, "ms1_points", pts);
-    PyDict_SetItemString(d, "spilled", df->ms1.spilled ? Py_True : Py_False);
+    PyDict_SetItemString(d, "spilled", df->ms1.spilled() ? Py_True : Py_False);
     Py_DECREF(n1); Py_DECREF(n2); Py_DECREF(pts);
     return d;
 }
@@ -704,6 +706,7 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
     opts.group_min_correlation = dict_get_double(opts_dict, "group_min_correlation", 0.85);
     bool do_eic_bleed = dict_get_bool(opts_dict, "do_eic_bleed", true);
     bool do_round = dict_get_bool(opts_dict, "round_floats", true);
+    bool consume_decoded = dict_get_bool(opts_dict, "consume_decoded", true);
     int n_threads = dict_get_int(opts_dict, "n_threads", 1);
 
     PyObject* add_seq = PyDict_GetItemString(opts_dict, "adducts");
@@ -724,7 +727,7 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
     if (dneg && PyTuple_Check(dneg) && PyTuple_Size(dneg) == 6) opts.default_neg = parse_adduct_tuple(dneg);
 
     std::unique_ptr<mcx::ExtractedState> state;
-    std::vector<mcx::MS2RecordRec> ms2_records;
+    std::vector<int64_t> ms2_scan_nums;
     mcx::PostProcessStats pp_stats;
     double t_extract = 0.0;
     std::string err;
@@ -742,9 +745,17 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
         auto t1 = std::chrono::steady_clock::now();
         t_extract = std::chrono::duration<double>(t1 - t0).count();
 
+        std::vector<mcx::MS2RecordRec> ms2_records;
         mcx::run_ms2_and_grouping_cpp(
-            *df, *state, cfg_by_pol, default_cfg, opts, ms2_records, pp_stats
+            *df, *state, cfg_by_pol, default_cfg, opts, ms2_records, pp_stats, consume_decoded, n_threads
         );
+        // Only scan_number is needed for ms2_scan_numbers column; free full MS2RecordRec vector immediately!
+        ms2_scan_nums.resize(ms2_records.size());
+        for (size_t i = 0; i < ms2_records.size(); ++i) {
+            ms2_scan_nums[i] = ms2_records[i].scan_number;
+        }
+        std::vector<mcx::MS2RecordRec>().swap(ms2_records);
+        mcx::trim_malloc_heap();
     } catch (const std::exception& e) {
         err = e.what();
     }
@@ -967,7 +978,7 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
             } else {
                 PyObject* tup = PyTuple_New(static_cast<Py_ssize_t>(idxs.size()));
                 for (size_t k = 0; k < idxs.size(); ++k) {
-                    int64_t sn = ms2_records[idxs[k]].scan_number;
+                    int64_t sn = ms2_scan_nums[static_cast<size_t>(idxs[k])];
                     if (sn >= 0) {
                         PyTuple_SET_ITEM(tup, static_cast<Py_ssize_t>(k), PyLong_FromLongLong(sn));
                     } else {
@@ -1055,7 +1066,11 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
         Py_DECREF(lst);
     }
 
-    for (auto& kv : str_cache) Py_DECREF(kv.second);
+    // Free feature/relation vectors before allocating potentially large MS2 stats lists!
+    std::vector<int64_t>().swap(ms2_scan_nums);
+    std::vector<mcx::FeatureRecCpp>().swap(state->features);
+    std::vector<std::vector<mcx::IonRelationCpp>>().swap(state->relations);
+    mcx::trim_malloc_heap();
 
     // Build stats dict matching pipeline.py + ms2.py + gapfill.py + grouping.py
     PyObject* stats = PyDict_New();
@@ -1091,7 +1106,7 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
     s_i64("ion_mobility_ms1_profile_inferred_frames", state->im_profile_inferred_frames);
     s_i64("peak_active_traces", state->peak_active_traces);
     s_i64("peak_live_nodes", state->peak_live_nodes);
-    s_i64("discarded_ms1_noise_spans", static_cast<int64_t>(state->discarded_spans.size()));
+    s_i64("discarded_ms1_noise_spans", state->discarded_spans_count);
     if (state->discarded_bleed_features > 0) {
         s_i64("discarded_ms1_bleed_features", state->discarded_bleed_features);
     }
@@ -1104,6 +1119,7 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
         PyDict_SetItemString(stats, "ms1_polarities", pl);
         Py_DECREF(pl);
     }
+    state.reset();
 
     s_f64("_t_extract", t_extract);
     s_f64("_t_ms2_assoc", pp_stats.t_ms2_assoc);
@@ -1129,44 +1145,63 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
         s_i64("ms2_gapfill_peak_retained_values", pp_stats.ms2_gapfill_peak_retained_values);
         s_map("ms2_gapfill_status_counts", pp_stats.ms2_gapfill_status_counts);
 
+        // Pre-intern all repeated dict keys once so 700k+ PASEF dicts share key PyUnicode objects!
+        PyObject* k_spec_idx = PyUnicode_InternFromString("spectrum_index");
+        PyObject* k_native_id = PyUnicode_InternFromString("native_id");
+        PyObject* k_scan_num = PyUnicode_InternFromString("scan_number");
+        PyObject* k_rt_sec = PyUnicode_InternFromString("rt_seconds");
+        PyObject* k_pmz = PyUnicode_InternFromString("precursor_mz");
+        PyObject* k_pol = PyUnicode_InternFromString("polarity");
+        PyObject* k_pcnt = PyUnicode_InternFromString("precursor_count");
+        PyObject* k_iso_w = PyUnicode_InternFromString("isolation_width");
+        PyObject* k_reason = PyUnicode_InternFromString("reason");
+        PyObject* k_pol_src = PyUnicode_InternFromString("polarity_source");
+        PyObject* k_prec_ref = PyUnicode_InternFromString("precursor_ref");
+        PyObject* k_feat_id = PyUnicode_InternFromString("feature_id");
+        PyObject* k_ms2_lidx = PyUnicode_InternFromString("ms2_list_index");
+
         // unassigned_ms2 list
         PyObject* ulst = PyList_New(static_cast<Py_ssize_t>(pp_stats.unassigned_ms2.size()));
         for (size_t i = 0; i < pp_stats.unassigned_ms2.size(); ++i) {
             const auto& u = pp_stats.unassigned_ms2[i];
             PyObject* ud = PyDict_New();
-            auto ui = [&](const char* k, int64_t v) { PyObject* o = PyLong_FromLongLong(v); PyDict_SetItemString(ud, k, o); Py_DECREF(o); };
-            auto us = [&](const char* k, const std::string& v) { PyObject* o = PyUnicode_FromStringAndSize(v.data(), static_cast<Py_ssize_t>(v.size())); PyDict_SetItemString(ud, k, o); Py_DECREF(o); };
-            ui("spectrum_index", u.spectrum_index);
-            us("native_id", u.native_id);
-            if (u.scan_number >= 0) ui("scan_number", u.scan_number);
-            else PyDict_SetItemString(ud, "scan_number", Py_None);
-            if (u.has_rt) { PyObject* o = PyFloat_FromDouble(u.rt_seconds); PyDict_SetItemString(ud, "rt_seconds", o); Py_DECREF(o); }
-            else PyDict_SetItemString(ud, "rt_seconds", Py_None);
-            if (u.has_precursor_mz) { PyObject* o = PyFloat_FromDouble(u.precursor_mz); PyDict_SetItemString(ud, "precursor_mz", o); Py_DECREF(o); }
-            else PyDict_SetItemString(ud, "precursor_mz", Py_None);
-            us("polarity", mcx::polarity_to_str(u.polarity));
-            ui("precursor_count", u.precursor_count);
-            if (u.has_isolation_width) { PyObject* o = PyFloat_FromDouble(u.isolation_width); PyDict_SetItemString(ud, "isolation_width", o); Py_DECREF(o); }
-            else PyDict_SetItemString(ud, "isolation_width", Py_None);
-            us("reason", u.reason);
-            us("polarity_source", pol_source_cstr(u.polarity_source));
+            auto ui = [&](PyObject* k, int64_t v) { PyObject* o = PyLong_FromLongLong(v); PyDict_SetItem(ud, k, o); Py_DECREF(o); };
+            auto us_intern = [&](PyObject* k, const std::string& v) { PyObject* o = intern_str(v); PyDict_SetItem(ud, k, o); Py_DECREF(o); };
+            ui(k_spec_idx, u.spectrum_index);
+            {
+                PyObject* o = PyUnicode_FromStringAndSize(u.native_id.data(), static_cast<Py_ssize_t>(u.native_id.size()));
+                PyDict_SetItem(ud, k_native_id, o);
+                Py_DECREF(o);
+            }
+            if (u.scan_number >= 0) ui(k_scan_num, u.scan_number);
+            else PyDict_SetItem(ud, k_scan_num, Py_None);
+            if (u.has_rt) { PyObject* o = PyFloat_FromDouble(u.rt_seconds); PyDict_SetItem(ud, k_rt_sec, o); Py_DECREF(o); }
+            else PyDict_SetItem(ud, k_rt_sec, Py_None);
+            if (u.has_precursor_mz) { PyObject* o = PyFloat_FromDouble(u.precursor_mz); PyDict_SetItem(ud, k_pmz, o); Py_DECREF(o); }
+            else PyDict_SetItem(ud, k_pmz, Py_None);
+            us_intern(k_pol, mcx::polarity_to_str(u.polarity));
+            ui(k_pcnt, u.precursor_count);
+            if (u.has_isolation_width) { PyObject* o = PyFloat_FromDouble(u.isolation_width); PyDict_SetItem(ud, k_iso_w, o); Py_DECREF(o); }
+            else PyDict_SetItem(ud, k_iso_w, Py_None);
+            us_intern(k_reason, u.reason);
+            us_intern(k_pol_src, pol_source_cstr(u.polarity_source));
             PyList_SET_ITEM(ulst, static_cast<Py_ssize_t>(i), ud);
         }
+        std::vector<mcx::UnassignedMS2Rec>().swap(pp_stats.unassigned_ms2);
         PyDict_SetItemString(stats, "unassigned_ms2", ulst); Py_DECREF(ulst);
 
         // ms2_polarity_inferences
         PyObject* pilst = PyList_New(static_cast<Py_ssize_t>(pp_stats.ms2_polarity_inferences.size()));
         for (size_t i = 0; i < pp_stats.ms2_polarity_inferences.size(); ++i) {
             const auto& p = pp_stats.ms2_polarity_inferences[i];
-            PyObject* pd = Py_BuildValue(
-                "{s:L,s:s,s:s,s:s}",
-                "spectrum_index", static_cast<long long>(p.spectrum_index),
-                "native_id", p.native_id.c_str(),
-                "polarity", mcx::polarity_to_str(p.polarity),
-                "precursor_ref", p.precursor_ref.c_str()
-            );
+            PyObject* pd = PyDict_New();
+            PyObject* o0 = PyLong_FromLongLong(p.spectrum_index); PyDict_SetItem(pd, k_spec_idx, o0); Py_DECREF(o0);
+            PyObject* o1 = PyUnicode_FromStringAndSize(p.native_id.data(), static_cast<Py_ssize_t>(p.native_id.size())); PyDict_SetItem(pd, k_native_id, o1); Py_DECREF(o1);
+            PyObject* o2 = intern_str(mcx::polarity_to_str(p.polarity)); PyDict_SetItem(pd, k_pol, o2); Py_DECREF(o2);
+            PyObject* o3 = PyUnicode_FromStringAndSize(p.precursor_ref.data(), static_cast<Py_ssize_t>(p.precursor_ref.size())); PyDict_SetItem(pd, k_prec_ref, o3); Py_DECREF(o3);
             PyList_SET_ITEM(pilst, static_cast<Py_ssize_t>(i), pd);
         }
+        std::vector<mcx::PolarityInferenceRec>().swap(pp_stats.ms2_polarity_inferences);
         PyDict_SetItemString(stats, "ms2_polarity_inferences", pilst); Py_DECREF(pilst);
 
         // best_ms2_apex_fallback_feature_ids
@@ -1182,34 +1217,43 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
         for (size_t i = 0; i < pp_stats.ms2_identifier_fallbacks.size(); ++i) {
             const auto& x = pp_stats.ms2_identifier_fallbacks[i];
             PyObject* xd = PyDict_New();
-            PyObject* o1 = PyLong_FromLongLong(x.feature_id); PyDict_SetItemString(xd, "feature_id", o1); Py_DECREF(o1);
-            PyObject* o2 = PyLong_FromLong(x.ms2_list_index); PyDict_SetItemString(xd, "ms2_list_index", o2); Py_DECREF(o2);
+            PyObject* o1 = PyLong_FromLongLong(x.feature_id); PyDict_SetItem(xd, k_feat_id, o1); Py_DECREF(o1);
+            PyObject* o2 = PyLong_FromLong(x.ms2_list_index); PyDict_SetItem(xd, k_ms2_lidx, o2); Py_DECREF(o2);
             if (x.scan_number >= 0) {
-                PyObject* o3 = PyLong_FromLongLong(x.scan_number); PyDict_SetItemString(xd, "scan_number", o3); Py_DECREF(o3);
+                PyObject* o3 = PyLong_FromLongLong(x.scan_number); PyDict_SetItem(xd, k_scan_num, o3); Py_DECREF(o3);
             } else {
-                PyDict_SetItemString(xd, "scan_number", Py_None);
+                PyDict_SetItem(xd, k_scan_num, Py_None);
             }
             PyObject* o4 = PyUnicode_FromStringAndSize(x.native_id.data(), static_cast<Py_ssize_t>(x.native_id.size()));
-            PyDict_SetItemString(xd, "native_id", o4); Py_DECREF(o4);
-            PyObject* o5 = PyLong_FromLongLong(x.spectrum_index); PyDict_SetItemString(xd, "spectrum_index", o5); Py_DECREF(o5);
+            PyDict_SetItem(xd, k_native_id, o4); Py_DECREF(o4);
+            PyObject* o5 = PyLong_FromLongLong(x.spectrum_index); PyDict_SetItem(xd, k_spec_idx, o5); Py_DECREF(o5);
             PyList_SET_ITEM(rfb, static_cast<Py_ssize_t>(i), xd);
         }
+        std::vector<mcx::MS2RefFallbackRec>().swap(pp_stats.ms2_identifier_fallbacks);
         PyDict_SetItemString(stats, "ms2_identifier_fallbacks", rfb); Py_DECREF(rfb);
 
         // best_ms2_identifier_fallbacks
         PyObject* bfb = PyList_New(static_cast<Py_ssize_t>(pp_stats.best_ms2_identifier_fallbacks.size()));
         for (size_t i = 0; i < pp_stats.best_ms2_identifier_fallbacks.size(); ++i) {
             const auto& x = pp_stats.best_ms2_identifier_fallbacks[i];
-            PyObject* xd = Py_BuildValue(
-                "{s:L,s:s,s:L}",
-                "feature_id", static_cast<long long>(x.feature_id),
-                "native_id", x.native_id.c_str(),
-                "spectrum_index", static_cast<long long>(x.spectrum_index)
-            );
+            PyObject* xd = PyDict_New();
+            PyObject* o1 = PyLong_FromLongLong(x.feature_id); PyDict_SetItem(xd, k_feat_id, o1); Py_DECREF(o1);
+            PyObject* o2 = PyUnicode_FromStringAndSize(x.native_id.data(), static_cast<Py_ssize_t>(x.native_id.size())); PyDict_SetItem(xd, k_native_id, o2); Py_DECREF(o2);
+            PyObject* o3 = PyLong_FromLongLong(x.spectrum_index); PyDict_SetItem(xd, k_spec_idx, o3); Py_DECREF(o3);
             PyList_SET_ITEM(bfb, static_cast<Py_ssize_t>(i), xd);
         }
+        std::vector<mcx::BestMS2FallbackRec>().swap(pp_stats.best_ms2_identifier_fallbacks);
         PyDict_SetItemString(stats, "best_ms2_identifier_fallbacks", bfb); Py_DECREF(bfb);
+
+        Py_DECREF(k_spec_idx); Py_DECREF(k_native_id); Py_DECREF(k_scan_num);
+        Py_DECREF(k_rt_sec); Py_DECREF(k_pmz); Py_DECREF(k_pol);
+        Py_DECREF(k_pcnt); Py_DECREF(k_iso_w); Py_DECREF(k_reason);
+        Py_DECREF(k_pol_src); Py_DECREF(k_prec_ref); Py_DECREF(k_feat_id);
+        Py_DECREF(k_ms2_lidx);
     }
+
+    for (auto& kv : str_cache) Py_DECREF(kv.second);
+    mcx::trim_malloc_heap();
 
     if (opts.group_ions) {
         s_i64("adduct_relations", pp_stats.adduct_relations);

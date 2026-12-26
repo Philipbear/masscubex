@@ -117,13 +117,15 @@ struct PostProcessStats {
 };
 
 void run_ms2_and_grouping_cpp(
-    const DecodedFile& file,
+    DecodedFile& file,
     ExtractedState& state,
     const std::unordered_map<int8_t, PolarityConfigCpp>& cfg_by_pol,
     const PolarityConfigCpp& default_cfg,
     const PipelineRunOptions& opts,
     std::vector<MS2RecordRec>& out_ms2_records,
-    PostProcessStats& out_stats
+    PostProcessStats& out_stats,
+    bool consume_decoded = true,
+    int n_threads = 1
 );
 
 }  // namespace mcx

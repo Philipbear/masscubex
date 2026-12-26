@@ -724,3 +724,180 @@ def test_native_vs_python_audit_regressions(tmp_path, monkeypatch):
         Config(auto_tune=False, include_peak_area=True, associate_ms2=False, group_ions=False),
         monkeypatch=monkeypatch,
     )
+
+
+# ---------------------------------------------------------------------------
+# 6. Bounded-RSS Streaming Stores, Sliding-Unmap XML & In-Place Index Parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not native_available(), reason="Native C++17 extension not built")
+@pytest.mark.parametrize("budget_mb", [0.0, 0.001])
+@pytest.mark.parametrize("group_isf", [True, False])
+def test_native_spilled_stores_dda_centroid_and_profile_parity(
+    tmp_path, monkeypatch, budget_mb, group_isf
+):
+    monkeypatch.setenv("MASSCUBEX_DECODE_THREADS", "4")
+    rng = np.random.default_rng(1906)
+
+    # (a) DDA centroid with MS2 (both with and without precursor_intensity metadata), ISF, and seeding
+    spectra_c = []
+    sid = 1
+    for s in range(40):
+        rt = float(s * 2.0)
+        bg_mz = np.linspace(110.0, 490.0, 32)
+        bg_y = rng.uniform(40.0, 80.0, 32)
+        mzs = list(bg_mz)
+        ys = list(bg_y)
+        env = np.exp(-0.5 * ((rt - 36.0) / 4.5) ** 2)
+        if env > 0.05:
+            mzs.extend([300.1000, 301.1034, 322.0819, 175.0500])
+            ys.extend([12000.0 * env, 2500.0 * env, 3500.0 * env, 1800.0 * env])
+        if 24 <= s <= 27:
+            mzs.append(420.2500)
+            ys.append({24: 180.0, 25: 500.0, 26: 460.0, 27: 170.0}[s])
+        ord_ = np.argsort(mzs)
+        spectra_c.append(mzml_spectrum(sid, rt, np.array(mzs)[ord_], np.array(ys)[ord_]))
+        sid += 1
+        if s in (17, 18, 19):
+            # Omit precursor_intensity metadata so collect_ms2_metadata reads spilled preceding MS1!
+            prec = precursor_mzml(300.1000, width=1.0).replace(
+                '<cvParam accession="MS:1000042" value="1000"/>', ""
+            )
+            spectra_c.append(
+                mzml_spectrum(
+                    sid, rt + 0.1, [175.0500, 240.0000], [2500.0, 900.0], level=2, precursor=prec
+                )
+            )
+            sid += 1
+        if s == 25:
+            spectra_c.append(
+                mzml_spectrum(
+                    sid,
+                    rt + 0.1,
+                    [120.0, 210.0],
+                    [700.0, 500.0],
+                    level=2,
+                    precursor=precursor_mzml(420.2500, width=1.0),
+                )
+            )
+            sid += 1
+
+    src_c = write_mzml(tmp_path / f"spilled_cent_{budget_mb}_{group_isf}.mzML", spectra_c)
+    cfg_c = Config(
+        auto_tune=False,
+        scan_cache_mb=budget_mb,
+        group_isf=group_isf,
+        include_ion_relations=True,
+        include_peak_area=True,
+    )
+    rows_c, meta_c = _run_parity(
+        src_c, tmp_path / f"c_{budget_mb}_{group_isf}", cfg_c, monkeypatch=monkeypatch
+    )
+    assert len(rows_c) >= 4
+    assert meta_c["scan_cache"]["spilled_mmap"] is True
+
+    # (b) DDA profile with forced spill across MS1Store, ProfileCentroidCache, and MS2PeakStore
+    if group_isf:
+        spectra_p = []
+        sid = 1
+        for s in range(30):
+            rt = float(s * 2.0)
+            amp1 = 9000.0 * np.exp(-0.5 * ((rt - 26.0) / 4.0) ** 2)
+            amp2 = 4000.0 * np.exp(-0.5 * ((rt - 26.0) / 4.0) ** 2)
+            m1, y1 = _make_profile_peak(250.1000, max(50.0, amp1))
+            m2, y2 = _make_profile_peak(251.1034, max(50.0, amp2))
+            m3, y3 = _make_profile_peak(150.0500, max(50.0, 0.2 * amp1))
+            mz = np.concatenate([m1, m2, m3])
+            y = np.concatenate([y1, y2, y3])
+            ord_ = np.argsort(mz)
+            spectra_p.append(
+                mzml_spectrum(sid, rt, mz[ord_], y[ord_], mode="profile")
+            )
+            sid += 1
+            if s == 13:
+                spectra_p.append(
+                    mzml_spectrum(
+                        sid,
+                        rt + 0.1,
+                        [150.0500, 190.0000],
+                        [1800.0, 900.0],
+                        level=2,
+                        mode="centroid",
+                        precursor=precursor_mzml(250.1000, width=1.0),
+                    )
+                )
+                sid += 1
+            if s == 20:
+                spectra_p.append(
+                    mzml_spectrum(
+                        sid,
+                        rt + 0.1,
+                        [110.0, 140.0],
+                        [600.0, 400.0],
+                        level=2,
+                        mode="centroid",
+                        precursor=precursor_mzml(380.2000, width=1.0),
+                    )
+                )
+                sid += 1
+
+        src_p = write_mzml(tmp_path / f"spilled_prof_{budget_mb}.mzML", spectra_p)
+        # Test both inline profile cache spill (min_intensity=0) and ensure_profile_cache spill (min_intensity=5)
+        for min_int in (0.0, 5.0):
+            cfg_p = Config(
+                auto_tune=False,
+                scan_cache_mb=budget_mb,
+                min_intensity=min_int,
+                include_ion_relations=True,
+            )
+            rows_p, meta_p = _run_parity(
+                src_p, tmp_path / f"p_{budget_mb}_{min_int}", cfg_p, monkeypatch=monkeypatch
+            )
+            assert len(rows_p) >= 2
+            assert meta_p["scan_cache"]["spilled_mmap"] is True
+
+
+@pytest.mark.skipif(not native_available(), reason="Native C++17 extension not built")
+def test_native_american_flag_sort_postfilter_and_sliding_mmap_unmap(tmp_path, monkeypatch):
+    """Exercise >8 MiB XmlStream sliding munmap AND >4096-pt in-place American Flag Sort."""
+    monkeypatch.setenv("MASSCUBEX_DECODE_THREADS", "4")
+    rng = np.random.default_rng(1907)
+    spectra = []
+    n_scans = 60  # span = 118s (>= 60s, >= 40 scans -> runs 2D EIC bleed filter!)
+    # ~420 uncompressed float64 points/scan (~12 KB XML/scan -> pad XML comments to exceed 9 MiB)
+    pad_comment = "<!-- " + ("X" * 160000) + " -->"
+    for s in range(n_scans):
+        rt = float(s * 2.0)
+        bg_mz = np.linspace(110.0, 890.0, 180)
+        bg_y = rng.uniform(50.0, 90.0, 180)
+        mzs = list(bg_mz)
+        ys = list(bg_y)
+        # 100 persistent elevated ions (ensures > 6,000 retained centroids -> triggers 1024-bucket sort)
+        for k in range(100):
+            mzs.append(150.0 + k * 5.0)
+            ys.append(500.0 + 30.0 * np.sin(s * 0.2 + k))
+        # Real peak + M+1 isotope
+        env = np.exp(-0.5 * ((rt - 60.0) / 5.0) ** 2)
+        if env > 0.05:
+            mzs.extend([312.1500, 313.1534])
+            ys.extend([25000.0 * env, 5000.0 * env])
+        ord_ = np.argsort(mzs)
+        sp = mzml_spectrum(s + 1, rt, np.array(mzs)[ord_], np.array(ys)[ord_], compress=False)
+        spectra.append(pad_comment + sp)
+
+    src = write_mzml(tmp_path / "sliding_unmap_big.mzML", spectra)
+    assert src.stat().st_size > 9 * 1024 * 1024  # strictly exceeds 8 MiB sliding unmap chunk!
+
+    # Verify standalone inspect_acquisition also crosses sliding unmap cleanly
+    acq = inspect_acquisition(src)
+    assert acq.ms_levels == {"1": n_scans}
+
+    cfg = Config(auto_tune=False, associate_ms2=False, scan_cache_mb=0.05)
+    rows, meta = _run_parity(src, tmp_path / "big_sort", cfg, monkeypatch=monkeypatch)
+    assert meta["retained_centroids"] > 4096
+    assert meta["scan_cache"]["spilled_mmap"] is True
+    # Real peak + isotope must survive; persistent bleed must be suppressed
+    assert any(abs(r["mz"] - 312.15) < 0.01 for r in rows)
+    assert any(abs(r["mz"] - 313.1534) < 0.01 for r in rows)
+    assert len(rows) < 20

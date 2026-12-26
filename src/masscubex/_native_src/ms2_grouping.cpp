@@ -75,15 +75,25 @@ static const char* ineligible_reason_cpp(const MS2RecordRec& rec, const Polarity
 // ============================================================================
 
 static void collect_ms2_metadata(
-    const DecodedFile& file,
+    DecodedFile& file,
     const std::unordered_map<int8_t, PolarityConfigCpp>& cfg_by_pol,
     const PolarityConfigCpp& default_cfg,
-    std::vector<MS2RecordRec>& records
+    std::vector<MS2RecordRec>& records,
+    bool consume_decoded
 ) {
     const auto& ms1 = file.ms1;
-    const double* all_mz = ms1.mz_data();
-    const double* all_int = ms1.int_data();
-    records = file.ms2;  // metadata copy only (peaks remain in file.ms2_mz/ms2_int)
+    if (consume_decoded) {
+        records = std::move(file.ms2);
+        std::vector<MS2RecordRec>().swap(file.ms2);
+    } else {
+        records = file.ms2;
+    }
+
+    int32_t cached_parent = -1;
+    const double* cached_mz = nullptr;
+    const double* cached_int = nullptr;
+    size_t cached_n = 0;
+    std::vector<double> ms1_scratch;
 
     for (auto& rec : records) {
         if (rec.polarity == POL_UNKNOWN) {
@@ -137,10 +147,13 @@ static void collect_ms2_metadata(
                     double tol = lookup_radius(
                         rec.precursor_mz, eff.ms2_mz_tolerance_da, eff.ms2_mz_tolerance_ppm, eff.regions, 1
                     );
-                    int64_t o0 = ms1.offsets[parent], o1 = ms1.offsets[parent + 1];
-                    const double* pmz = all_mz + o0;
-                    const double* pint = all_int + o0;
-                    size_t n = static_cast<size_t>(o1 - o0);
+                    if (parent != cached_parent) {
+                        ms1.read_scan(static_cast<size_t>(parent), cached_mz, cached_int, cached_n, ms1_scratch);
+                        cached_parent = parent;
+                    }
+                    const double* pmz = cached_mz;
+                    const double* pint = cached_int;
+                    size_t n = cached_n;
                     size_t left = static_cast<size_t>(std::lower_bound(pmz, pmz + n, rec.precursor_mz - tol) - pmz);
                     size_t right = static_cast<size_t>(std::upper_bound(pmz, pmz + n, rec.precursor_mz + tol) - pmz);
                     if (right > left) {
@@ -201,6 +214,7 @@ static double instantaneous_intensity_cpp(
 }
 
 static void apply_ms2_assignments_cpp(
+    const SpillableScanStore& ms2_peaks,
     ExtractedState& state,
     const std::vector<MS2RecordRec>& records,
     const std::vector<MS2AssignRec>& assignments,
@@ -336,7 +350,10 @@ static void apply_ms2_assignments_cpp(
         feat.best_ms2_isolation_width = best.isolation_width;
         feat.has_best_ms2_isolation_width = std::isfinite(best.isolation_width);
         if (best.peak_count >= 0) feat.best_ms2_peak_count = best.peak_count;
-        else if (best.has_peaks) feat.best_ms2_peak_count = static_cast<int32_t>(best.peak_stop - best.peak_start);
+        else if (best.has_peaks && best.peak_rec_idx >= 0) {
+            size_t pri = static_cast<size_t>(best.peak_rec_idx);
+            feat.best_ms2_peak_count = static_cast<int32_t>(ms2_peaks.offsets[pri + 1] - ms2_peaks.offsets[pri]);
+        }
         feat.best_ms2_fragment_intensity = best.fragment_intensity;
         feat.has_best_ms2_fragment_intensity = std::isfinite(best.fragment_intensity);
         feat.best_ms2_precursor_intensity = best.precursor_intensity;
@@ -354,6 +371,7 @@ static void apply_ms2_assignments_cpp(
 }
 
 static std::vector<MS2AssignRec> associate_ms2_cpp(
+    const SpillableScanStore& ms2_peaks,
     ExtractedState& state,
     std::vector<MS2RecordRec>& records,
     const std::unordered_map<int8_t, PolarityConfigCpp>& cfg_by_pol,
@@ -363,7 +381,7 @@ static std::vector<MS2AssignRec> associate_ms2_cpp(
 ) {
     size_t nr = records.size();
     if (nr == 0) {
-        apply_ms2_assignments_cpp(state, records, {}, opts, stats);
+        apply_ms2_assignments_cpp(ms2_peaks, state, records, {}, opts, stats);
         return {};
     }
     size_t nf = state.features.size();
@@ -488,7 +506,7 @@ static std::vector<MS2AssignRec> associate_ms2_cpp(
         }
         assignments.push_back({static_cast<int32_t>(best), "matched"});
     }
-    apply_ms2_assignments_cpp(state, records, assignments, opts, stats);
+    apply_ms2_assignments_cpp(ms2_peaks, state, records, assignments, opts, stats);
     return assignments;
 }
 
@@ -1133,7 +1151,7 @@ static void seed_ms2_features_cpp(
 
     int64_t retained_values = 0;
     std::vector<double> smooth, sc1, sc2, wbuf, gbuf, scratch;
-    std::vector<double> base_raw, cmz, cy, cthr;
+    std::vector<double> cmz, cy, cthr;
 
     auto finish_refined = [&](GapMeasurement& meas) {
         if (!meas.refine || meas.finalized) return;
@@ -1161,11 +1179,11 @@ static void seed_ms2_features_cpp(
         stats.ms2_gapfill_passes = 1;
         const auto& ms1 = file.ms1;
         size_t n_scans = ms1.n_scans();
-        const double* all_mz = ms1.mz_data();
-        const double* all_int = ms1.int_data();
 
         std::vector<size_t> refine_ids, fixed_ids, ref_ids, dense_extra_ids;
         std::vector<double> ref_dists, dense_extra_dists;
+        std::vector<double> ms1_scan_scratch, pcache_scan_scratch;
+        ProfileScratch gap_prof_sc;
 
         for (size_t s = 0; s < n_scans; ++s) {
             int8_t pol = ms1.polarities[s];
@@ -1213,10 +1231,10 @@ static void seed_ms2_features_cpp(
                 }
             }
 
-            int64_t o0 = ms1.offsets[s], o1 = ms1.offsets[s + 1];
-            size_t sn = static_cast<size_t>(o1 - o0);
-            const double* smz = all_mz + o0;
-            const double* sy = all_int + o0;
+            const double* smz = nullptr;
+            const double* sy = nullptr;
+            size_t sn = 0;
+            ms1.read_scan(s, smz, sy, sn, ms1_scan_scratch);
 
             const double* raw_mz = smz;
             const double* raw_y = sy;
@@ -1225,14 +1243,14 @@ static void seed_ms2_features_cpp(
             bool need_centroid = !is_cent && (!refine_ids.empty() || use_robust);
             if (need_centroid) {
                 if (file.ensure_profile_cache(eff.noise_window_da, eff.profile_min_points, eff.profile_gap_factor)) {
-                    int64_t c0 = file.profile_cache.offsets[s], c1 = file.profile_cache.offsets[s + 1];
-                    raw_mz = file.profile_cache.mz.data() + c0;
-                    raw_y = file.profile_cache.intensity.data() + c0;
-                    raw_n = static_cast<size_t>(c1 - c0);
+                    const double* dummy_thr = nullptr;
+                    file.profile_cache.data.read_record(s, raw_mz, raw_y, dummy_thr, raw_n, pcache_scan_scratch);
                 } else {
-                    profile_baseline_bins_cpp(smz, sy, sn, eff.noise_window_da, base_raw);
-                    centroid_profile_cpp(smz, sy, base_raw.data(), base_raw.data(), sn,
-                                         eff.profile_min_points, eff.profile_gap_factor, cmz, cy, cthr);
+                    profile_baseline_bins_cpp(smz, sy, sn, eff.noise_window_da,
+                                              gap_prof_sc.base_raw, &gap_prof_sc.bin_scratch);
+                    centroid_profile_cpp(smz, sy, gap_prof_sc.base_raw.data(), gap_prof_sc.base_raw.data(), sn,
+                                         eff.profile_min_points, eff.profile_gap_factor,
+                                         cmz, cy, cthr, &gap_prof_sc);
                     raw_mz = cmz.data();
                     raw_y = cy.data();
                     raw_n = cmz.size();
@@ -1543,7 +1561,7 @@ static void seed_ms2_features_cpp(
     for (size_t i = first_feature; i < state.features.size(); ++i) {
         stats.ms2_gapfill_status_counts[quant_status_str(state.features[i].ms1_quant_status)] += 1;
     }
-    apply_ms2_assignments_cpp(state, records, assignments, opts, stats);
+    apply_ms2_assignments_cpp(file.ms2_peaks, state, records, assignments, opts, stats);
 }
 
 // ============================================================================
@@ -1559,9 +1577,9 @@ struct FastEicQuerier {
     size_t cur_anchor_idx = std::numeric_limits<size_t>::max();
     std::vector<int32_t> cur_scan_idxs;  // length m; -1 if trace time not found in post_ms1
 
-    void init_pols(std::unordered_map<int8_t, PostFilterPol>& post_ms1) {
+    void init_pols(std::unordered_map<int8_t, PostFilterPol>& post_ms1, int n_threads) {
         for (auto& kv : post_ms1) {
-            kv.second.build_mz_index();
+            kv.second.build_mz_index(n_threads);
             size_t ns = kv.second.scan_rts.size();
             scan_stamp_by_pol[kv.first].assign(ns, 0);
             scan_pos_by_pol[kv.first].assign(ns, 0);
@@ -1603,49 +1621,30 @@ struct FastEicQuerier {
         (void)ns;
     }
 
-    // Hybrid O(min(hits, m log K)) mathematically exact EIC extraction!
+    // O(log N + hits) mathematically exact EIC extraction over compact in-place sorted PostFilterPol!
     void query_eic(
         const PostFilterPol& pf, double partner_mz, double eic_tol, size_t m, std::vector<double>& out_y
     ) const {
         out_y.assign(m, 0.0);
-        size_t n_pts = pf.sorted_mz.size();
+        size_t n_pts = pf.pts.size();
         if (n_pts == 0 || m == 0) return;
-        const double* smz = pf.sorted_mz.data();
-        size_t p0 = static_cast<size_t>(std::lower_bound(smz, smz + n_pts, partner_mz - eic_tol) - smz);
-        size_t p1 = static_cast<size_t>(std::upper_bound(smz, smz + n_pts, partner_mz + eic_tol) - smz);
-        if (p0 >= p1) return;
+        const SortedPt* spts = pf.pts.data();
+        const SortedPt* it0 = std::lower_bound(
+            spts, spts + n_pts, partner_mz - eic_tol, [](const SortedPt& p, double v) { return p.mz < v; }
+        );
+        const SortedPt* it1 = std::upper_bound(
+            it0, spts + n_pts, partner_mz + eic_tol, [](double v, const SortedPt& p) { return v < p.mz; }
+        );
+        if (it0 >= it1) return;
 
-        size_t hits = p1 - p0;
-        if (hits <= m * 14) {
-            const auto& stamps = scan_stamp_by_pol.at(cur_pol);
-            const auto& pos = scan_pos_by_pol.at(cur_pol);
-            const int32_t* ssc = pf.sorted_scan.data();
-            const double* sy = pf.sorted_int.data();
-            int32_t st = cur_stamp;
-            for (size_t p = p0; p < p1; ++p) {
-                int32_t sc = ssc[p];
-                if (stamps[sc] == st) {
-                    int32_t slot = pos[sc];
-                    if (sy[p] > out_y[slot]) out_y[slot] = sy[p];
-                }
-            }
-        } else {
-            const double* pmz = pf.pts_mz.data();
-            const double* py = pf.pts_int.data();
-            double lo_m = partner_mz - eic_tol, hi_m = partner_mz + eic_tol;
-            for (size_t k = 0; k < m; ++k) {
-                int32_t sc = cur_scan_idxs[k];
-                if (sc < 0) continue;
-                int64_t a = pf.starts[sc], b = pf.stops[sc];
-                const double* s0 = pmz + a;
-                size_t len = static_cast<size_t>(b - a);
-                size_t l = static_cast<size_t>(std::lower_bound(s0, s0 + len, lo_m) - s0);
-                size_t r = static_cast<size_t>(std::upper_bound(s0, s0 + len, hi_m) - s0);
-                double mx = 0.0;
-                for (size_t j = l; j < r; ++j) {
-                    if (py[a + j] > mx) mx = py[a + j];
-                }
-                out_y[k] = mx;
+        const auto& stamps = scan_stamp_by_pol.at(cur_pol);
+        const auto& pos = scan_pos_by_pol.at(cur_pol);
+        int32_t st = cur_stamp;
+        for (const SortedPt* p = it0; p < it1; ++p) {
+            int32_t sc = p->scan;
+            if (stamps[sc] == st) {
+                int32_t slot = pos[sc];
+                if (p->intensity > out_y[slot]) out_y[slot] = p->intensity;
             }
         }
     }
@@ -1681,7 +1680,8 @@ static void group_ions_cpp(
     const std::unordered_map<int8_t, PolarityConfigCpp>& cfg_by_pol,
     const PolarityConfigCpp& default_cfg,
     const PipelineRunOptions& opts,
-    PostProcessStats& stats
+    PostProcessStats& stats,
+    int n_threads
 ) {
     stats.adduct_relations = 0;
     stats.neutral_loss_relations = 0;
@@ -1693,7 +1693,7 @@ static void group_ions_cpp(
     if (n == 0) return;
 
     FastEicQuerier querier;
-    querier.init_pols(state.post_ms1);
+    querier.init_pols(state.post_ms1, n_threads);
 
     std::vector<double> masses(n), apices(n), heights(n);
     std::vector<int8_t> pols(n);
@@ -2300,6 +2300,7 @@ static void group_ions_cpp(
 
     std::unordered_set<size_t> anchor_iso_set;
     std::vector<size_t> cands;
+    std::vector<double> ms2_pk_scratch;
 
     for (size_t anchor : order) {
         auto& f = state.features[anchor];
@@ -2344,17 +2345,25 @@ static void group_ions_cpp(
         }
         const MS2RecordRec* best_ms2 = (f.best_ms2_record_idx >= 0) ? &records[f.best_ms2_record_idx] : nullptr;
         double best_ms2_max_int = 0.0;
-        if (opts.group_isf && best_ms2 != nullptr && best_ms2->has_peaks && best_ms2->peak_stop > best_ms2->peak_start) {
-            double max_frag_mz = masses[anchor] - std::max(
-                0.5, lookup_radius(masses[anchor], eff.mz_tolerance_da, eff.mz_tolerance_ppm, eff.regions, 0)
+        const double* ms2_pmz = nullptr;
+        const double* ms2_pint = nullptr;
+        size_t ms2_npk = 0;
+        if (opts.group_isf && best_ms2 != nullptr && best_ms2->has_peaks && best_ms2->peak_rec_idx >= 0) {
+            const double* dummy_p = nullptr;
+            file.ms2_peaks.read_record(
+                static_cast<size_t>(best_ms2->peak_rec_idx), ms2_pmz, ms2_pint, dummy_p, ms2_npk, ms2_pk_scratch
             );
-            int64_t p0 = best_ms2->peak_start, p1 = best_ms2->peak_stop;
-            for (int64_t k = p0; k < p1; ++k) {
-                if (file.ms2_int[k] > best_ms2_max_int) best_ms2_max_int = file.ms2_int[k];
-            }
-            for (int64_t k = p0; k < p1; ++k) {
-                if (file.ms2_mz[k] < max_frag_mz) {
-                    ions.push_back({nullptr, file.ms2_mz[k], static_cast<size_t>(k - p0)});
+            if (ms2_npk > 0) {
+                double max_frag_mz = masses[anchor] - std::max(
+                    0.5, lookup_radius(masses[anchor], eff.mz_tolerance_da, eff.mz_tolerance_ppm, eff.regions, 0)
+                );
+                for (size_t k = 0; k < ms2_npk; ++k) {
+                    if (ms2_pint[k] > best_ms2_max_int) best_ms2_max_int = ms2_pint[k];
+                }
+                for (size_t k = 0; k < ms2_npk; ++k) {
+                    if (ms2_pmz[k] < max_frag_mz) {
+                        ions.push_back({nullptr, ms2_pmz[k], k});
+                    }
                 }
             }
         }
@@ -2490,8 +2499,8 @@ static void group_ions_cpp(
                 ra.ev_ms2_native_id = best_ms2->native_id;
                 ra.ev_ms2_spectrum_index = best_ms2->spectrum_index;
                 ra.fragment_mz = iq.target;
-                ra.fragment_rel_int = (best_ms2_max_int > 0.0)
-                                          ? (file.ms2_int[best_ms2->peak_start + static_cast<int64_t>(iq.frag_idx)] / best_ms2_max_int)
+                ra.fragment_rel_int = (best_ms2_max_int > 0.0 && ms2_pint != nullptr)
+                                          ? (ms2_pint[iq.frag_idx] / best_ms2_max_int)
                                           : 0.0;
                 links[anchor].push_back(ra);
 
@@ -2536,21 +2545,25 @@ static void group_ions_cpp(
 }  // namespace
 
 void run_ms2_and_grouping_cpp(
-    const DecodedFile& file,
+    DecodedFile& file,
     ExtractedState& state,
     const std::unordered_map<int8_t, PolarityConfigCpp>& cfg_by_pol,
     const PolarityConfigCpp& default_cfg,
     const PipelineRunOptions& opts,
     std::vector<MS2RecordRec>& out_ms2_records,
-    PostProcessStats& out_stats
+    PostProcessStats& out_stats,
+    bool consume_decoded,
+    int n_threads
 ) {
     using clk = std::chrono::steady_clock;
     out_ms2_records.clear();
 
     if (opts.associate_ms2) {
         auto t0 = clk::now();
-        collect_ms2_metadata(file, cfg_by_pol, default_cfg, out_ms2_records);
-        auto assignments = associate_ms2_cpp(state, out_ms2_records, cfg_by_pol, default_cfg, opts, out_stats);
+        collect_ms2_metadata(file, cfg_by_pol, default_cfg, out_ms2_records, consume_decoded);
+        auto assignments = associate_ms2_cpp(
+            file.ms2_peaks, state, out_ms2_records, cfg_by_pol, default_cfg, opts, out_stats
+        );
         auto t1 = clk::now();
         out_stats.t_ms2_assoc = std::chrono::duration<double>(t1 - t0).count();
 
@@ -2560,12 +2573,29 @@ void run_ms2_and_grouping_cpp(
         out_stats.t_ms2_gapfill = std::chrono::duration<double>(t3 - t2).count();
     }
 
+    // Raw MS1 & profile centroid cache are never needed after MS2 seeding; release before grouping!
+    std::vector<DiscardedSpanCpp>().swap(state.discarded_spans);
+    if (consume_decoded) {
+        file.ms1.release_data();
+        file.profile_cache.clear();
+        trim_malloc_heap();
+    }
+
     if (opts.group_ions) {
         auto t0 = clk::now();
-        group_ions_cpp(file, state, out_ms2_records, cfg_by_pol, default_cfg, opts, out_stats);
+        group_ions_cpp(file, state, out_ms2_records, cfg_by_pol, default_cfg, opts, out_stats, n_threads);
         auto t1 = clk::now();
         out_stats.t_grouping = std::chrono::duration<double>(t1 - t0).count();
     }
+
+    // Release EIC index, trace buffers, and MS2 fragment peak store before Python output materialization.
+    state.post_ms1.clear();
+    std::vector<double>().swap(state.trace_y);
+    std::vector<double>().swap(state.trace_t);
+    if (consume_decoded) {
+        file.ms2_peaks.clear();
+    }
+    trim_malloc_heap();
 }
 
 }  // namespace mcx

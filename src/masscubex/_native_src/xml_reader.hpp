@@ -61,29 +61,101 @@ struct ReadOptions {
     double profile_gap_factor = 4.0;
     double isf_min_relative_intensity = 0.0;
     int isf_max_peaks = 0;
+    // MS2 peak retention (only needed when group_ions && group_isf)
+    bool retain_ms2_peaks = true;
     // Inline parallel profile centroiding during read_file / read_and_inspect
     bool inline_profile_centroid = false;
     bool drop_raw_profile_if_no_ms2 = true;
-    // Spill MS1 binary store to anonymous unlinked temp file above this byte threshold (0 = always RAM)
-    size_t ms1_spill_bytes = 256ULL * 1024ULL * 1024ULL;
+    // Spill binary stores to anonymous unlinked temp files above this byte threshold (0 = always RAM)
+    size_t ms1_spill_bytes = 64ULL * 1024ULL * 1024ULL;
     std::string temp_dir;
 };
 
-struct MS1Store {
-    // Flat contiguous MS1 arrays: either backed by vectors or read-only mmap
-    std::vector<double> mz_vec;
-    std::vector<double> int_vec;
-    // Optional mmap backing (POSIX)
-    int mz_fd = -1;
-    int int_fd = -1;
-    double* mz_map = nullptr;
-    double* int_map = nullptr;
-    size_t mz_map_bytes = 0;
-    size_t int_map_bytes = 0;
+struct ProfileScratch {
+    std::vector<double> base_raw;
+    std::vector<double> bin_scratch;
+    std::vector<size_t> peaks;
+    std::vector<size_t> starts;
+    std::vector<size_t> ends;
+    std::vector<size_t> valleys;
+};
+
+// Bounded-RAM, zero-mmap spillable store for 2 or 3 parallel double arrays per record.
+// Below spill_threshold: zero-copy contiguous RAM vectors.
+// Above spill_threshold: 1 MiB buffered sequential writes to a single unlinked fd,
+// read via thread-safe pread() (zero RssFile / VmRSS growth on Linux & macOS).
+struct SpillableScanStore {
+    size_t n_cols = 2;
+    size_t spill_threshold = 64ULL * 1024ULL * 1024ULL;
+    std::string temp_dir;
+    std::string temp_prefix = "mcx_bin_";
+
+    std::vector<double> col0;
+    std::vector<double> col1;
+    std::vector<double> col2;
+    int fd = -1;
+    std::vector<char> wbuf;
     bool spilled = false;
     size_t total_points = 0;
+    std::vector<int64_t> offsets;  // len = n_records + 1
 
-    std::vector<int64_t> offsets;         // len = n_scans + 1
+    explicit SpillableScanStore(size_t cols = 2, const char* prefix = "mcx_bin_")
+        : n_cols(cols), temp_prefix(prefix ? prefix : "mcx_bin_") {}
+    ~SpillableScanStore();
+    SpillableScanStore(const SpillableScanStore&) = delete;
+    SpillableScanStore& operator=(const SpillableScanStore&) = delete;
+    SpillableScanStore(SpillableScanStore&& other) noexcept;
+    SpillableScanStore& operator=(SpillableScanStore&& other) noexcept;
+
+    void configure(size_t cols, size_t threshold, const std::string& tdir, const char* prefix);
+    size_t n_records() const { return offsets.size() > 1 ? (offsets.size() - 1) : 0; }
+    void append(const double* c0, const double* c1, const double* c2, size_t n);
+    void finalize();
+    void release_data();
+    void clear();
+
+    // Thread-safe single-record read (zero-copy when !spilled; single pread() into scratch when spilled).
+    void read_record(
+        size_t r,
+        const double*& p0, const double*& p1, const double*& p2, size_t& n,
+        std::vector<double>& scratch
+    ) const;
+
+    // Single pread() of contiguous records [r_begin, r_end) into batch_buf (no-op when !spilled).
+    void read_batch(size_t r_begin, size_t r_end, std::vector<double>& batch_buf) const;
+
+    // Zero-copy slice into RAM or batch_buf populated by read_batch(r_begin, r_end, batch_buf).
+    inline void batch_slice(
+        size_t r, size_t r_begin, const std::vector<double>& batch_buf,
+        const double*& p0, const double*& p1, const double*& p2, size_t& n
+    ) const {
+        int64_t o0 = offsets[r];
+        int64_t o1 = offsets[r + 1];
+        n = static_cast<size_t>(o1 - o0);
+        if (n == 0) {
+            p0 = p1 = p2 = nullptr;
+            return;
+        }
+        if (!spilled) {
+            p0 = col0.data() + o0;
+            p1 = col1.data() + o0;
+            p2 = (n_cols == 3) ? (col2.data() + o0) : nullptr;
+        } else {
+            size_t rel = static_cast<size_t>(o0 - offsets[r_begin]);
+            p0 = batch_buf.data() + rel * n_cols;
+            p1 = p0 + n;
+            p2 = (n_cols == 3) ? (p1 + n) : nullptr;
+        }
+    }
+
+private:
+    void write_buffered(const void* data, size_t bytes);
+    void flush_wbuf();
+};
+
+struct MS1Store {
+    SpillableScanStore data{2, "mcx_ms1_"};
+
     std::vector<double> rts;              // seconds
     std::vector<int8_t> polarities;       // POL_*
     std::vector<uint8_t> centroided;      // 1 or 0
@@ -102,16 +174,33 @@ struct MS1Store {
     std::vector<double> raw_obs_low;
     std::vector<double> raw_obs_high;
 
-    ~MS1Store();
     MS1Store() = default;
     MS1Store(const MS1Store&) = delete;
     MS1Store& operator=(const MS1Store&) = delete;
-    MS1Store(MS1Store&& other) noexcept;
-    MS1Store& operator=(MS1Store&& other) noexcept;
+    MS1Store(MS1Store&&) noexcept = default;
+    MS1Store& operator=(MS1Store&&) noexcept = default;
 
-    const double* mz_data() const { return spilled ? mz_map : mz_vec.data(); }
-    const double* int_data() const { return spilled ? int_map : int_vec.data(); }
+    bool spilled() const { return data.spilled; }
+    size_t total_points() const { return data.total_points; }
+    const std::vector<int64_t>& offsets() const { return data.offsets; }
     size_t n_scans() const { return rts.size(); }
+
+    void read_scan(
+        size_t s, const double*& pmz, const double*& py, size_t& n, std::vector<double>& scratch
+    ) const {
+        const double* dummy = nullptr;
+        data.read_record(s, pmz, py, dummy, n, scratch);
+    }
+    void read_batch(size_t s_begin, size_t s_end, std::vector<double>& batch_buf) const {
+        data.read_batch(s_begin, s_end, batch_buf);
+    }
+    inline void batch_slice(
+        size_t s, size_t s_begin, const std::vector<double>& batch_buf,
+        const double*& pmz, const double*& py, size_t& n
+    ) const {
+        const double* dummy = nullptr;
+        data.batch_slice(s, s_begin, batch_buf, pmz, py, dummy, n);
+    }
 
     void append_scan(
         const double* mz, const double* intensity, size_t n,
@@ -124,37 +213,36 @@ struct MS1Store {
         double raw_lo = std::numeric_limits<double>::quiet_NaN(),
         double raw_hi = std::numeric_limits<double>::quiet_NaN()
     );
-    void finalize_storage();
-    void close_mmap();
+    void finalize_storage() { data.finalize(); }
+    void release_data() { data.release_data(); }
 };
 
 struct MS2RecordRec {
-    double rt = -1.0;  // NaN if missing
-    std::string native_id;
-    int64_t spectrum_index = -1;
-    int64_t scan_number = -1;  // -1 if None
-    int8_t polarity = POL_UNKNOWN;
+    double rt = -1.0;                    // NaN if missing
     double precursor_mz = -1.0;          // NaN if None
     double precursor_intensity = -1.0;   // NaN if None
-    int32_t precursor_charge = 0;        // 0 if None (has_charge flag distinguishes)
-    bool has_charge = false;
-    std::string precursor_ref;
     double isolation_width = -1.0;       // NaN if None
-    int32_t precursor_count = 0;
-    uint8_t precursor_mz_source = 0;     // 0=missing, 1=selected_ion, 2=isolation_target
-    int8_t centroided = -1;              // -1=None, 0=False, 1=True
     double fragment_intensity = -1.0;    // NaN if None
+    int64_t spectrum_index = -1;
+    int64_t scan_number = -1;            // -1 if None
+    std::string native_id;
+    std::string precursor_ref;
+    int32_t precursor_charge = 0;        // 0 if None (has_charge distinguishes)
+    int32_t precursor_count = 0;
     int32_t peak_count = -1;             // -1 if None
-    uint8_t intensity_source = 0;        // 0=unavailable, 1=metadata, 2=preceding_ms1
-    uint8_t polarity_source = 0;         // 0=metadata, 1=unknown, 2=precursor_reference
-    int8_t intensity_polarity = POL_UNKNOWN;
     // Preceding MS1 scan index in MS1Store by polarity at stream emission time
     int32_t prev_ms1_pos = -1;
     int32_t prev_ms1_neg = -1;
     int32_t prev_ms1_unk = -1;
-    // Offset into MS2Store flat arrays (0..0 if not retained)
-    int64_t peak_start = 0;
-    int64_t peak_stop = 0;
+    // Record index into DecodedFile::ms2_peaks (-1 if not retained)
+    int32_t peak_rec_idx = -1;
+    int8_t polarity = POL_UNKNOWN;
+    int8_t centroided = -1;              // -1=None, 0=False, 1=True
+    int8_t intensity_polarity = POL_UNKNOWN;
+    uint8_t precursor_mz_source = 0;     // 0=missing, 1=selected_ion, 2=isolation_target
+    uint8_t intensity_source = 0;        // 0=unavailable, 1=metadata, 2=preceding_ms1
+    uint8_t polarity_source = 0;         // 0=metadata, 1=unknown, 2=precursor_reference
+    bool has_charge = false;
     bool has_peaks = false;
 };
 
@@ -163,18 +251,24 @@ struct ProfileCentroidCache {
     double noise_window_da = 0.0;
     int profile_min_points = 0;
     double profile_gap_factor = 0.0;
-    std::vector<int64_t> offsets;  // length n_scans + 1 (only populated for !centroided scans)
-    std::vector<double> mz;
-    std::vector<double> intensity;
-    std::vector<double> thr;
+    SpillableScanStore data{3, "mcx_prof_"};
+
+    void clear() {
+        valid = false;
+        noise_window_da = 0.0;
+        profile_min_points = 0;
+        profile_gap_factor = 0.0;
+        data.clear();
+    }
 };
 
 struct DecodedFile {
     bool fallback_python = false;
+    size_t spill_bytes = 64ULL * 1024ULL * 1024ULL;
+    std::string temp_dir;
     MS1Store ms1;
     std::vector<MS2RecordRec> ms2;
-    std::vector<double> ms2_mz;
-    std::vector<double> ms2_int;
+    SpillableScanStore ms2_peaks{2, "mcx_ms2_"};
     mutable ProfileCentroidCache profile_cache;
 
     bool ensure_profile_cache(
@@ -199,12 +293,14 @@ ReadAndInspectResult read_and_inspect_cpp(
 
 // Standalone profile centroiding + merging shared by xml_reader & core_ops
 void profile_baseline_bins_cpp(
-    const double* mz, const double* intensity, size_t n, double width, std::vector<double>& out
+    const double* mz, const double* intensity, size_t n, double width,
+    std::vector<double>& out, std::vector<double>* bin_scratch = nullptr
 );
 void centroid_profile_cpp(
     const double* mz, const double* intensity, const double* baseline, const double* threshold,
     size_t n, int min_points, double gap_factor,
-    std::vector<double>& out_mz, std::vector<double>& out_int, std::vector<double>& out_thr
+    std::vector<double>& out_mz, std::vector<double>& out_int, std::vector<double>& out_thr,
+    ProfileScratch* scratch = nullptr
 );
 void merge_centroids_cpp(
     const double* mz, const double* intensity, const double* threshold, size_t n, double tol,

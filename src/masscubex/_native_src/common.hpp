@@ -2,13 +2,135 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace mcx {
+
+inline void trim_malloc_heap() {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
+// Persistent low-overhead worker pool (caller executes worker 0; spawns n_threads - 1 threads once).
+class FixedThreadPool {
+public:
+    explicit FixedThreadPool(int n_threads) : n_threads_(std::max(1, n_threads)) {
+        if (n_threads_ > 1) {
+            workers_.reserve(static_cast<size_t>(n_threads_ - 1));
+            worker_excs_.resize(static_cast<size_t>(n_threads_));
+            for (int t = 1; t < n_threads_; ++t) {
+                workers_.emplace_back([this, t]() { worker_loop(t); });
+            }
+        }
+    }
+
+    ~FixedThreadPool() {
+        if (!workers_.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true;
+                ++epoch_;
+            }
+            cv_start_.notify_all();
+            for (auto& w : workers_) w.join();
+        }
+    }
+
+    FixedThreadPool(const FixedThreadPool&) = delete;
+    FixedThreadPool& operator=(const FixedThreadPool&) = delete;
+
+    int size() const { return n_threads_; }
+
+    template <typename Fn>
+    void run(int n_active, Fn&& fn) {
+        int active = std::max(1, std::min(n_active, n_threads_));
+        if (active == 1) {
+            fn(0);
+            return;
+        }
+        std::function<void(int)> task_ref = std::ref(fn);
+        std::fill(worker_excs_.begin(), worker_excs_.end(), nullptr);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            task_ = &task_ref;
+            active_workers_ = active;
+            done_count_ = 0;
+            ++epoch_;
+        }
+        cv_start_.notify_all();
+        std::exception_ptr main_exc = nullptr;
+        try {
+            fn(0);
+        } catch (...) {
+            main_exc = std::current_exception();
+        }
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [&]() { return done_count_ == active - 1; });
+            task_ = nullptr;
+        }
+        if (main_exc) std::rethrow_exception(main_exc);
+        for (int t = 1; t < active; ++t) {
+            if (worker_excs_[static_cast<size_t>(t)]) {
+                std::rethrow_exception(worker_excs_[static_cast<size_t>(t)]);
+            }
+        }
+    }
+
+private:
+    void worker_loop(int wid) {
+        uint64_t my_epoch = 0;
+        while (true) {
+            std::function<void(int)>* cur_task = nullptr;
+            int active = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [&]() { return epoch_ != my_epoch; });
+                my_epoch = epoch_;
+                if (stop_) return;
+                cur_task = task_;
+                active = active_workers_;
+            }
+            if (wid < active && cur_task) {
+                try {
+                    (*cur_task)(wid);
+                } catch (...) {
+                    worker_excs_[static_cast<size_t>(wid)] = std::current_exception();
+                }
+                std::lock_guard<std::mutex> lk(mu_);
+                if (++done_count_ == active - 1) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    int n_threads_ = 1;
+    std::vector<std::thread> workers_;
+    std::vector<std::exception_ptr> worker_excs_;
+    std::mutex mu_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    std::function<void(int)>* task_ = nullptr;
+    int active_workers_ = 0;
+    int done_count_ = 0;
+    uint64_t epoch_ = 0;
+    bool stop_ = false;
+};
 
 // Polarity codes matching grouping.py
 constexpr int8_t POL_UNKNOWN = 0;

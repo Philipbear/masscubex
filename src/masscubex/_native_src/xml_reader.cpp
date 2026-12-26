@@ -31,10 +31,12 @@ namespace mcx {
 // ============================================================================
 
 void profile_baseline_bins_cpp(
-    const double* mz, const double* intensity, size_t n, double width, std::vector<double>& out
+    const double* mz, const double* intensity, size_t n, double width,
+    std::vector<double>& out, std::vector<double>* bin_scratch
 ) {
     out.assign(n, 0.0);
-    std::vector<double> scratch;
+    std::vector<double> local_scratch;
+    std::vector<double>& scratch = bin_scratch ? *bin_scratch : local_scratch;
     size_t start = 0;
     while (start < n) {
         double key = std::floor(mz[start] / width);
@@ -63,16 +65,26 @@ void profile_baseline_bins_cpp(
 void centroid_profile_cpp(
     const double* mz, const double* intensity, const double* baseline, const double* threshold,
     size_t n, int min_points, double gap_factor,
-    std::vector<double>& out_mz, std::vector<double>& out_int, std::vector<double>& out_thr
+    std::vector<double>& out_mz, std::vector<double>& out_int, std::vector<double>& out_thr,
+    ProfileScratch* sc
 ) {
     out_mz.clear();
     out_int.clear();
     out_thr.clear();
     if (n < 3) return;
-    std::vector<size_t> peaks, starts, ends;
-    peaks.reserve(n / 4 + 1);
-    starts.reserve(n / 4 + 1);
-    ends.reserve(n / 4 + 1);
+    ProfileScratch local_sc;
+    ProfileScratch& buf = sc ? *sc : local_sc;
+    auto& peaks = buf.peaks;
+    auto& starts = buf.starts;
+    auto& ends = buf.ends;
+    auto& valleys = buf.valleys;
+    peaks.clear();
+    starts.clear();
+    ends.clear();
+    size_t est = n / 4 + 1;
+    if (peaks.capacity() < est) peaks.reserve(est);
+    if (starts.capacity() < est) starts.reserve(est);
+    if (ends.capacity() < est) ends.reserve(est);
     size_t i = 1;
     while (i + 1 < n) {
         if (intensity[i] <= intensity[i - 1]) {
@@ -90,7 +102,7 @@ void centroid_profile_cpp(
     }
     size_t count = peaks.size();
     if (count == 0) return;
-    std::vector<size_t> valleys(count + 1);
+    valleys.resize(count + 1);
     valleys[0] = 0;
     valleys[count] = n - 1;
     for (size_t k = 1; k < count; ++k) {
@@ -101,9 +113,9 @@ void centroid_profile_cpp(
         }
         valleys[k] = valley;
     }
-    out_mz.reserve(count);
-    out_int.reserve(count);
-    out_thr.reserve(count);
+    if (out_mz.capacity() < count) out_mz.reserve(count);
+    if (out_int.capacity() < count) out_int.reserve(count);
+    if (out_thr.capacity() < count) out_thr.reserve(count);
     for (size_t k = 0; k < count; ++k) {
         size_t apex = peaks[k];
         double apex_limit = threshold[apex];
@@ -145,12 +157,12 @@ void merge_centroids_cpp(
 ) {
     out_mz.clear();
     out_int.clear();
-    out_thr.clear();
+    if (threshold) out_thr.clear();
     if (n == 0) return;
     if (tol <= 0.0 || n == 1) {
         out_mz.assign(mz, mz + n);
         out_int.assign(intensity, intensity + n);
-        out_thr.assign(threshold, threshold + n);
+        if (threshold) out_thr.assign(threshold, threshold + n);
         return;
     }
     bool need_merge = false;
@@ -162,7 +174,7 @@ void merge_centroids_cpp(
     if (!need_merge && !need_sort) {
         out_mz.assign(mz, mz + n);
         out_int.assign(intensity, intensity + n);
-        out_thr.assign(threshold, threshold + n);
+        if (threshold) out_thr.assign(threshold, threshold + n);
         return;
     }
     std::vector<double> smz, sy, sthr;
@@ -170,54 +182,60 @@ void merge_centroids_cpp(
         std::vector<size_t> ord(n);
         for (size_t i = 0; i < n; ++i) ord[i] = i;
         std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return mz[a] < mz[b]; });
-        smz.resize(n); sy.resize(n); sthr.resize(n);
+        smz.resize(n); sy.resize(n);
+        if (threshold) sthr.resize(n);
         for (size_t i = 0; i < n; ++i) {
-            smz[i] = mz[ord[i]]; sy[i] = intensity[ord[i]]; sthr[i] = threshold[ord[i]];
+            smz[i] = mz[ord[i]]; sy[i] = intensity[ord[i]];
+            if (threshold) sthr[i] = threshold[ord[i]];
         }
-        mz = smz.data(); intensity = sy.data(); threshold = sthr.data();
+        mz = smz.data(); intensity = sy.data();
+        if (threshold) threshold = sthr.data();
         need_merge = false;
         for (size_t i = 1; i < n; ++i) {
             if (mz[i] - mz[i - 1] < tol) { need_merge = true; break; }
         }
         if (!need_merge) {
-            out_mz.swap(smz); out_int.swap(sy); out_thr.swap(sthr);
+            out_mz.swap(smz); out_int.swap(sy);
+            if (threshold) out_thr.swap(sthr);
             return;
         }
     }
-    out_mz.reserve(n);
-    out_int.reserve(n);
-    out_thr.reserve(n);
+    if (out_mz.capacity() < n) out_mz.reserve(n);
+    if (out_int.capacity() < n) out_int.reserve(n);
+    if (threshold && out_thr.capacity() < n) out_thr.reserve(n);
     size_t i = 0;
     while (i < n) {
         double anchor = mz[i];
         double total_y = intensity[i];
         double weighted_mz = mz[i] * intensity[i];
-        double max_t = threshold[i];
+        double max_t = threshold ? threshold[i] : 0.0;
         size_t j = i + 1;
         while (j < n && mz[j] - anchor < tol) {
             double yj = intensity[j];
             total_y += yj;
             weighted_mz += mz[j] * yj;
-            if (threshold[j] > max_t) max_t = threshold[j];
+            if (threshold && threshold[j] > max_t) max_t = threshold[j];
             ++j;
         }
         out_mz.push_back(total_y > 0.0 ? (weighted_mz / total_y) : anchor);
         out_int.push_back(total_y);
-        out_thr.push_back(max_t);
+        if (threshold) out_thr.push_back(max_t);
         i = j;
     }
 }
 
 // ============================================================================
-// MS1Store (RAM + seamless anonymous unlinked mmap spill)
+// SpillableScanStore & MS1Store (bounded RAM + zero-mmap pread() streaming)
 // ============================================================================
 
-static int make_unlinked_temp(const std::string& temp_dir) {
-    std::string tmpl = temp_dir.empty() ? "/tmp/mcx_ms1_XXXXXX" : (temp_dir + "/.mcx_ms1_XXXXXX");
+static int make_unlinked_temp(const std::string& temp_dir, const std::string& prefix) {
+    std::string tmpl = temp_dir.empty()
+                           ? ("/tmp/" + prefix + "XXXXXX")
+                           : (temp_dir + "/." + prefix + "XXXXXX");
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back('\0');
     int fd = mkstemp(buf.data());
-    if (fd < 0) throw std::runtime_error("Failed to create temporary MS1 backing file");
+    if (fd < 0) throw std::runtime_error("Failed to create temporary backing file");
     unlink(buf.data());
     return fd;
 }
@@ -226,110 +244,208 @@ static void write_all(int fd, const void* data, size_t bytes) {
     const char* p = static_cast<const char*>(data);
     size_t left = bytes;
     while (left > 0) {
-        ssize_t w = write(fd, p, left);
-        if (w <= 0) throw std::runtime_error("Failed writing temporary MS1 backing file");
+        ssize_t w = 0;
+        do {
+            w = write(fd, p, left);
+        } while (w < 0 && errno == EINTR);
+        if (w <= 0) throw std::runtime_error("Failed writing temporary backing file");
         p += w;
         left -= static_cast<size_t>(w);
     }
 }
 
-void MS1Store::close_mmap() {
-    if (mz_map && mz_map != MAP_FAILED) {
-        munmap(mz_map, mz_map_bytes);
-    }
-    if (int_map && int_map != MAP_FAILED) {
-        munmap(int_map, int_map_bytes);
-    }
-    mz_map = nullptr;
-    int_map = nullptr;
-    mz_map_bytes = 0;
-    int_map_bytes = 0;
-    if (mz_fd >= 0) {
-        close(mz_fd);
-        mz_fd = -1;
-    }
-    if (int_fd >= 0) {
-        close(int_fd);
-        int_fd = -1;
+static void pread_all(int fd, void* data, size_t bytes, off_t offset) {
+    char* p = static_cast<char*>(data);
+    size_t left = bytes;
+    off_t cur_off = offset;
+    while (left > 0) {
+        ssize_t r = 0;
+        do {
+            r = pread(fd, p, left, cur_off);
+        } while (r < 0 && errno == EINTR);
+        if (r <= 0) throw std::runtime_error("Failed reading temporary backing file");
+        p += r;
+        cur_off += r;
+        left -= static_cast<size_t>(r);
     }
 }
 
-MS1Store::~MS1Store() { close_mmap(); }
+static constexpr size_t SPILL_WBUF_BYTES = 1ULL << 20;  // 1 MiB sequential write buffer
 
-MS1Store::MS1Store(MS1Store&& other) noexcept
-    : mz_vec(std::move(other.mz_vec)),
-      int_vec(std::move(other.int_vec)),
-      mz_fd(other.mz_fd),
-      int_fd(other.int_fd),
-      mz_map(other.mz_map),
-      int_map(other.int_map),
-      mz_map_bytes(other.mz_map_bytes),
-      int_map_bytes(other.int_map_bytes),
+SpillableScanStore::~SpillableScanStore() {
+    if (fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+}
+
+SpillableScanStore::SpillableScanStore(SpillableScanStore&& other) noexcept
+    : n_cols(other.n_cols),
+      spill_threshold(other.spill_threshold),
+      temp_dir(std::move(other.temp_dir)),
+      temp_prefix(std::move(other.temp_prefix)),
+      col0(std::move(other.col0)),
+      col1(std::move(other.col1)),
+      col2(std::move(other.col2)),
+      fd(other.fd),
+      wbuf(std::move(other.wbuf)),
       spilled(other.spilled),
       total_points(other.total_points),
-      offsets(std::move(other.offsets)),
-      rts(std::move(other.rts)),
-      polarities(std::move(other.polarities)),
-      centroided(std::move(other.centroided)),
-      spectrum_index(std::move(other.spectrum_index)),
-      acq_low(std::move(other.acq_low)),
-      acq_high(std::move(other.acq_high)),
-      invalid_acq_range(std::move(other.invalid_acq_range)),
-      im_scans(std::move(other.im_scans)),
-      im_array_collapsed(std::move(other.im_array_collapsed)),
-      im_profile_inferred(std::move(other.im_profile_inferred)),
-      inferred_repr(std::move(other.inferred_repr)),
-      native_ids(std::move(other.native_ids)),
-      collapsed_native_ids(std::move(other.collapsed_native_ids)),
-      raw_point_counts(std::move(other.raw_point_counts)),
-      raw_obs_low(std::move(other.raw_obs_low)),
-      raw_obs_high(std::move(other.raw_obs_high)) {
-    other.mz_fd = -1;
-    other.int_fd = -1;
-    other.mz_map = nullptr;
-    other.int_map = nullptr;
-    other.mz_map_bytes = 0;
-    other.int_map_bytes = 0;
+      offsets(std::move(other.offsets)) {
+    other.fd = -1;
+    other.spilled = false;
+    other.total_points = 0;
 }
 
-MS1Store& MS1Store::operator=(MS1Store&& other) noexcept {
+SpillableScanStore& SpillableScanStore::operator=(SpillableScanStore&& other) noexcept {
     if (this != &other) {
-        close_mmap();
-        mz_vec = std::move(other.mz_vec);
-        int_vec = std::move(other.int_vec);
-        mz_fd = other.mz_fd;
-        int_fd = other.int_fd;
-        mz_map = other.mz_map;
-        int_map = other.int_map;
-        mz_map_bytes = other.mz_map_bytes;
-        int_map_bytes = other.int_map_bytes;
+        if (fd >= 0) close(fd);
+        n_cols = other.n_cols;
+        spill_threshold = other.spill_threshold;
+        temp_dir = std::move(other.temp_dir);
+        temp_prefix = std::move(other.temp_prefix);
+        col0 = std::move(other.col0);
+        col1 = std::move(other.col1);
+        col2 = std::move(other.col2);
+        fd = other.fd;
+        wbuf = std::move(other.wbuf);
         spilled = other.spilled;
         total_points = other.total_points;
         offsets = std::move(other.offsets);
-        rts = std::move(other.rts);
-        polarities = std::move(other.polarities);
-        centroided = std::move(other.centroided);
-        spectrum_index = std::move(other.spectrum_index);
-        acq_low = std::move(other.acq_low);
-        acq_high = std::move(other.acq_high);
-        invalid_acq_range = std::move(other.invalid_acq_range);
-        im_scans = std::move(other.im_scans);
-        im_array_collapsed = std::move(other.im_array_collapsed);
-        im_profile_inferred = std::move(other.im_profile_inferred);
-        inferred_repr = std::move(other.inferred_repr);
-        native_ids = std::move(other.native_ids);
-        collapsed_native_ids = std::move(other.collapsed_native_ids);
-        raw_point_counts = std::move(other.raw_point_counts);
-        raw_obs_low = std::move(other.raw_obs_low);
-        raw_obs_high = std::move(other.raw_obs_high);
-        other.mz_fd = -1;
-        other.int_fd = -1;
-        other.mz_map = nullptr;
-        other.int_map = nullptr;
-        other.mz_map_bytes = 0;
-        other.int_map_bytes = 0;
+        other.fd = -1;
+        other.spilled = false;
+        other.total_points = 0;
     }
     return *this;
+}
+
+void SpillableScanStore::configure(size_t cols, size_t threshold, const std::string& tdir, const char* prefix) {
+    n_cols = cols;
+    spill_threshold = threshold;
+    temp_dir = tdir;
+    if (prefix) temp_prefix = prefix;
+}
+
+void SpillableScanStore::write_buffered(const void* data, size_t bytes) {
+    if (bytes == 0) return;
+    if (bytes >= SPILL_WBUF_BYTES) {
+        flush_wbuf();
+        write_all(fd, data, bytes);
+        return;
+    }
+    if (wbuf.size() + bytes > SPILL_WBUF_BYTES) {
+        flush_wbuf();
+    }
+    const char* p = static_cast<const char*>(data);
+    wbuf.insert(wbuf.end(), p, p + bytes);
+}
+
+void SpillableScanStore::flush_wbuf() {
+    if (!wbuf.empty()) {
+        write_all(fd, wbuf.data(), wbuf.size());
+        wbuf.clear();
+    }
+}
+
+void SpillableScanStore::append(const double* c0, const double* c1, const double* c2, size_t n) {
+    if (offsets.empty()) offsets.push_back(0);
+    size_t new_total = total_points + n;
+    if (!spilled && spill_threshold > 0 && new_total * n_cols * sizeof(double) > spill_threshold) {
+        fd = make_unlinked_temp(temp_dir, temp_prefix);
+        wbuf.reserve(SPILL_WBUF_BYTES);
+        size_t n_prev = offsets.size() - 1;
+        for (size_t r = 0; r < n_prev; ++r) {
+            int64_t o0 = offsets[r];
+            int64_t o1 = offsets[r + 1];
+            size_t rn = static_cast<size_t>(o1 - o0);
+            if (rn > 0) {
+                write_buffered(col0.data() + o0, rn * sizeof(double));
+                write_buffered(col1.data() + o0, rn * sizeof(double));
+                if (n_cols == 3) write_buffered(col2.data() + o0, rn * sizeof(double));
+            }
+        }
+        std::vector<double>().swap(col0);
+        std::vector<double>().swap(col1);
+        std::vector<double>().swap(col2);
+        spilled = true;
+    }
+    if (spilled) {
+        if (n > 0) {
+            write_buffered(c0, n * sizeof(double));
+            write_buffered(c1, n * sizeof(double));
+            if (n_cols == 3) write_buffered(c2, n * sizeof(double));
+        }
+    } else if (n > 0) {
+        col0.insert(col0.end(), c0, c0 + n);
+        col1.insert(col1.end(), c1, c1 + n);
+        if (n_cols == 3) col2.insert(col2.end(), c2, c2 + n);
+    }
+    total_points = new_total;
+    offsets.push_back(static_cast<int64_t>(total_points));
+}
+
+void SpillableScanStore::finalize() {
+    if (offsets.empty()) offsets.push_back(0);
+    if (spilled) {
+        flush_wbuf();
+        std::vector<char>().swap(wbuf);
+    }
+}
+
+void SpillableScanStore::release_data() {
+    if (fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+    std::vector<char>().swap(wbuf);
+    std::vector<double>().swap(col0);
+    std::vector<double>().swap(col1);
+    std::vector<double>().swap(col2);
+}
+
+void SpillableScanStore::clear() {
+    release_data();
+    std::vector<int64_t>().swap(offsets);
+    total_points = 0;
+    spilled = false;
+}
+
+void SpillableScanStore::read_record(
+    size_t r,
+    const double*& p0, const double*& p1, const double*& p2, size_t& n,
+    std::vector<double>& scratch
+) const {
+    int64_t o0 = offsets[r];
+    int64_t o1 = offsets[r + 1];
+    n = static_cast<size_t>(o1 - o0);
+    if (n == 0) {
+        p0 = p1 = p2 = nullptr;
+        return;
+    }
+    if (!spilled) {
+        p0 = col0.data() + o0;
+        p1 = col1.data() + o0;
+        p2 = (n_cols == 3) ? (col2.data() + o0) : nullptr;
+        return;
+    }
+    scratch.resize(n * n_cols);
+    off_t byte_off = static_cast<off_t>(o0) * static_cast<off_t>(n_cols * sizeof(double));
+    pread_all(fd, scratch.data(), n * n_cols * sizeof(double), byte_off);
+    p0 = scratch.data();
+    p1 = p0 + n;
+    p2 = (n_cols == 3) ? (p1 + n) : nullptr;
+}
+
+void SpillableScanStore::read_batch(size_t r_begin, size_t r_end, std::vector<double>& batch_buf) const {
+    if (!spilled || r_begin >= r_end) return;
+    int64_t o_base = offsets[r_begin];
+    int64_t o_end = offsets[r_end];
+    size_t total_n = static_cast<size_t>(o_end - o_base);
+    batch_buf.resize(total_n * n_cols);
+    if (total_n > 0) {
+        off_t byte_off = static_cast<off_t>(o_base) * static_cast<off_t>(n_cols * sizeof(double));
+        pread_all(fd, batch_buf.data(), total_n * n_cols * sizeof(double), byte_off);
+    }
 }
 
 void MS1Store::append_scan(
@@ -341,30 +457,10 @@ void MS1Store::append_scan(
     size_t spill_threshold, const std::string& temp_dir,
     bool raw_dropped, size_t raw_n_pts, double raw_lo, double raw_hi
 ) {
-    if (offsets.empty()) offsets.push_back(0);
-    size_t new_total = total_points + n;
-    if (!spilled && spill_threshold > 0 && new_total * 2 * sizeof(double) > spill_threshold) {
-        mz_fd = make_unlinked_temp(temp_dir);
-        int_fd = make_unlinked_temp(temp_dir);
-        if (!mz_vec.empty()) {
-            write_all(mz_fd, mz_vec.data(), mz_vec.size() * sizeof(double));
-            write_all(int_fd, int_vec.data(), int_vec.size() * sizeof(double));
-        }
-        std::vector<double>().swap(mz_vec);
-        std::vector<double>().swap(int_vec);
-        spilled = true;
+    if (rts.empty()) {
+        data.configure(2, spill_threshold, temp_dir, "mcx_ms1_");
     }
-    if (spilled) {
-        if (n > 0) {
-            write_all(mz_fd, mz, n * sizeof(double));
-            write_all(int_fd, intensity, n * sizeof(double));
-        }
-    } else if (n > 0) {
-        mz_vec.insert(mz_vec.end(), mz, mz + n);
-        int_vec.insert(int_vec.end(), intensity, intensity + n);
-    }
-    total_points = new_total;
-    offsets.push_back(static_cast<int64_t>(total_points));
+    data.append(mz, intensity, nullptr, n);
     rts.push_back(rt);
     polarities.push_back(polarity);
     centroided.push_back(is_centroided ? 1 : 0);
@@ -386,23 +482,6 @@ void MS1Store::append_scan(
         raw_point_counts.push_back(n);
         raw_obs_low.push_back(n > 0 ? mz[0] : std::numeric_limits<double>::quiet_NaN());
         raw_obs_high.push_back(n > 0 ? mz[n - 1] : std::numeric_limits<double>::quiet_NaN());
-    }
-}
-
-void MS1Store::finalize_storage() {
-    if (offsets.empty()) offsets.push_back(0);
-    if (spilled && total_points > 0 && mz_map == nullptr) {
-        mz_map_bytes = total_points * sizeof(double);
-        int_map_bytes = total_points * sizeof(double);
-        void* p1 = mmap(nullptr, mz_map_bytes, PROT_READ, MAP_PRIVATE, mz_fd, 0);
-        void* p2 = mmap(nullptr, int_map_bytes, PROT_READ, MAP_PRIVATE, int_fd, 0);
-        if (p1 == MAP_FAILED || p2 == MAP_FAILED) {
-            if (p1 != MAP_FAILED) munmap(p1, mz_map_bytes);
-            if (p2 != MAP_FAILED) munmap(p2, int_map_bytes);
-            throw std::runtime_error("mmap failed for temporary MS1 backing store");
-        }
-        mz_map = static_cast<double*>(p1);
-        int_map = static_cast<double*>(p2);
     }
 }
 
@@ -912,6 +991,9 @@ public:
                 madvise(p, static_cast<size_t>(st.st_size), MADV_SEQUENTIAL);
                 mmap_ptr_ = static_cast<const char*>(p);
                 mmap_len_ = static_cast<size_t>(st.st_size);
+                long pg = sysconf(_SC_PAGESIZE);
+                page_size_ = (pg > 0) ? static_cast<size_t>(pg) : 4096ULL;
+                released_pos_ = 0;
                 data_ = mmap_ptr_;
                 len_ = mmap_len_;
                 is_mmap_ = true;
@@ -927,7 +1009,9 @@ public:
         len_ = 0;
     }
     ~XmlStream() {
-        if (mmap_ptr_) munmap(const_cast<char*>(mmap_ptr_), mmap_len_);
+        if (mmap_ptr_ && released_pos_ < mmap_len_) {
+            munmap(const_cast<char*>(mmap_ptr_ + released_pos_), mmap_len_ - released_pos_);
+        }
         if (gz_zs_init_) inflateEnd(&gz_zs_);
         if (raw_fd_ >= 0) close(raw_fd_);
     }
@@ -935,6 +1019,22 @@ public:
     bool fallback = false;
     bool eof_reached = false;
     bool is_mmap() const { return is_mmap_; }
+    size_t pos() const { return pos_; }
+    const char* base_ptr() const { return mmap_ptr_; }
+    size_t pending_unmap_bytes() const {
+        return (is_mmap_ && pos_ > released_pos_) ? (pos_ - released_pos_) : 0;
+    }
+
+    // Unmap consumed page-aligned prefix of file-backed mmap in >= 8 MiB chunks
+    // so multi-GB XML scans keep VmRSS / MM_FILEPAGES strictly bounded on Linux & macOS.
+    void release_up_to(size_t safe_pos) {
+        if (!is_mmap_ || safe_pos <= released_pos_) return;
+        size_t clamped = std::min(safe_pos, pos_);
+        size_t aligned = clamped & ~(page_size_ - 1);
+        if (aligned <= released_pos_ || (aligned - released_pos_) < (8ULL << 20)) return;
+        munmap(const_cast<char*>(mmap_ptr_ + released_pos_), aligned - released_pos_);
+        released_pos_ = aligned;
+    }
 
     inline bool ensure(size_t need) {
         if (len_ - pos_ >= need) return true;
@@ -1244,6 +1344,8 @@ public:
 private:
     const char* mmap_ptr_ = nullptr;
     size_t mmap_len_ = 0;
+    size_t released_pos_ = 0;
+    size_t page_size_ = 4096;
     bool is_mmap_ = false;
     int raw_fd_ = -1;
     bool is_gzip_ = false;
@@ -2292,6 +2394,7 @@ AcquisitionResult inspect_acquisition_cpp(const std::string& path) {
     std::string text_buf;
 
     while (true) {
+        if (xs.is_mmap()) xs.release_up_to(xs.pos());
         int kind = xs.next_tag(tag, attrs);
         if (xs.fallback || acq.res.fallback_python) {
             acq.res.fallback_python = true;
@@ -2434,9 +2537,54 @@ struct RawSpectrumJob {
     std::string error;
 };
 
-static void decode_one_job(RawSpectrumJob& job, const ReadOptions& opts, z_stream& zs,
-                           std::vector<uint8_t>& b64_buf, std::vector<uint8_t>& z_buf,
-                           std::string& clean_buf) {
+struct DecodeWorkerState {
+    z_stream zs{};
+    bool zs_init = false;
+    std::vector<uint8_t> b64_buf;
+    std::vector<uint8_t> z_buf;
+    std::string clean_buf;
+    ProfileScratch prof_sc;
+    std::vector<double> tmp_mz, tmp_y, tmp_thr, tmp_km, tmp_ky;
+    std::vector<size_t> tmp_keep;
+
+    DecodeWorkerState() {
+        if (inflateInit(&zs) != Z_OK) throw std::runtime_error("zlib inflateInit failed");
+        zs_init = true;
+    }
+    ~DecodeWorkerState() {
+        if (zs_init) inflateEnd(&zs);
+    }
+    DecodeWorkerState(const DecodeWorkerState&) = delete;
+    DecodeWorkerState& operator=(const DecodeWorkerState&) = delete;
+    DecodeWorkerState(DecodeWorkerState&& o) noexcept
+        : zs(o.zs),
+          zs_init(o.zs_init),
+          b64_buf(std::move(o.b64_buf)),
+          z_buf(std::move(o.z_buf)),
+          clean_buf(std::move(o.clean_buf)),
+          prof_sc(std::move(o.prof_sc)),
+          tmp_mz(std::move(o.tmp_mz)),
+          tmp_y(std::move(o.tmp_y)),
+          tmp_thr(std::move(o.tmp_thr)),
+          tmp_km(std::move(o.tmp_km)),
+          tmp_ky(std::move(o.tmp_ky)),
+          tmp_keep(std::move(o.tmp_keep)) {
+        o.zs_init = false;
+    }
+
+    void trim_oversized() {
+        constexpr size_t LIM_BYTES = 16ULL << 20;
+        if (b64_buf.capacity() > LIM_BYTES) std::vector<uint8_t>().swap(b64_buf);
+        if (z_buf.capacity() > LIM_BYTES) std::vector<uint8_t>().swap(z_buf);
+        if (clean_buf.capacity() > LIM_BYTES) std::string().swap(clean_buf);
+    }
+};
+
+static void decode_one_job(RawSpectrumJob& job, const ReadOptions& opts, DecodeWorkerState& ws) {
+    auto& zs = ws.zs;
+    auto& b64_buf = ws.b64_buf;
+    auto& z_buf = ws.z_buf;
+    auto& clean_buf = ws.clean_buf;
     try {
         bool is_ms1 = (job.level == 1);
         bool is_ms2 = (job.level == 2);
@@ -2570,14 +2718,14 @@ static void decode_one_job(RawSpectrumJob& job, const ReadOptions& opts, z_strea
                 job.raw_obs_lo = job.mz.front();
                 job.raw_obs_hi = job.mz.back();
             }
-            std::vector<double> base_raw;
             profile_baseline_bins_cpp(
-                job.mz.data(), job.intensity.data(), job.mz.size(), opts.noise_window_da, base_raw
+                job.mz.data(), job.intensity.data(), job.mz.size(), opts.noise_window_da,
+                ws.prof_sc.base_raw, &ws.prof_sc.bin_scratch
             );
             centroid_profile_cpp(
-                job.mz.data(), job.intensity.data(), base_raw.data(), base_raw.data(),
+                job.mz.data(), job.intensity.data(), ws.prof_sc.base_raw.data(), ws.prof_sc.base_raw.data(),
                 job.mz.size(), opts.profile_min_points, opts.profile_gap_factor,
-                job.prof_cmz, job.prof_cy, job.prof_cthr
+                job.prof_cmz, job.prof_cy, job.prof_cthr, &ws.prof_sc
             );
             job.has_prof_cache = true;
             if (job.drop_raw_profile) {
@@ -2594,13 +2742,17 @@ static void decode_one_job(RawSpectrumJob& job, const ReadOptions& opts, z_strea
             if (opts.do_preprocess_ms2 && opts.decode_ms2) {
                 // Inline preprocess_ms2 matching upstream_adapter.preprocess_ms2 + MS2Collector pruning
                 if (job.mode == 0 && static_cast<int>(job.mz.size()) >= opts.profile_min_points) {
-                    std::vector<double> base_raw, cmz, cy, cthr;
-                    profile_baseline_bins_cpp(job.mz.data(), job.intensity.data(), job.mz.size(), opts.noise_window_da, base_raw);
-                    centroid_profile_cpp(job.mz.data(), job.intensity.data(), base_raw.data(), base_raw.data(),
-                                         job.mz.size(), opts.profile_min_points, opts.profile_gap_factor,
-                                         cmz, cy, cthr);
-                    job.mz.swap(cmz);
-                    job.intensity.swap(cy);
+                    profile_baseline_bins_cpp(
+                        job.mz.data(), job.intensity.data(), job.mz.size(), opts.noise_window_da,
+                        ws.prof_sc.base_raw, &ws.prof_sc.bin_scratch
+                    );
+                    centroid_profile_cpp(
+                        job.mz.data(), job.intensity.data(), ws.prof_sc.base_raw.data(), ws.prof_sc.base_raw.data(),
+                        job.mz.size(), opts.profile_min_points, opts.profile_gap_factor,
+                        ws.tmp_mz, ws.tmp_y, ws.tmp_thr, &ws.prof_sc
+                    );
+                    job.mz.swap(ws.tmp_mz);
+                    job.intensity.swap(ws.tmp_y);
                 }
                 double max_y = 0.0;
                 for (double v : job.intensity) if (v > max_y) max_y = v;
@@ -2616,54 +2768,67 @@ static void decode_one_job(RawSpectrumJob& job, const ReadOptions& opts, z_strea
                 job.mz.resize(w);
                 job.intensity.resize(w);
                 if (opts.centroid_mz_tolerance_da > 0.0 && job.mz.size() > 1) {
-                    std::vector<double> zeros(job.mz.size(), 0.0), mmz, my, mthr;
-                    merge_centroids_cpp(job.mz.data(), job.intensity.data(), zeros.data(),
-                                        job.mz.size(), opts.centroid_mz_tolerance_da, mmz, my, mthr);
-                    job.mz.swap(mmz);
-                    job.intensity.swap(my);
+                    merge_centroids_cpp(job.mz.data(), job.intensity.data(), nullptr,
+                                        job.mz.size(), opts.centroid_mz_tolerance_da, ws.tmp_mz, ws.tmp_y, ws.tmp_thr);
+                    job.mz.swap(ws.tmp_mz);
+                    job.intensity.swap(ws.tmp_y);
                 }
                 double fsum = 0.0;
                 for (double v : job.intensity) fsum += v;
                 if (!std::isfinite(fsum)) throw std::runtime_error("MS2 summed fragment intensity overflow");
                 job.fragment_intensity = fsum;
                 job.peak_count = static_cast<int32_t>(job.mz.size());
-                // ISF pruning
-                if (!job.mz.empty() && (opts.isf_min_relative_intensity > 0.0 ||
-                    (opts.isf_max_peaks > 0 && static_cast<int>(job.mz.size()) > opts.isf_max_peaks))) {
-                    double pmax = 0.0;
-                    for (double v : job.intensity) if (v > pmax) pmax = v;
-                    double rel_cut = pmax * opts.isf_min_relative_intensity;
-                    std::vector<size_t> keep;
-                    keep.reserve(job.mz.size());
-                    for (size_t i = 0; i < job.mz.size(); ++i) {
-                        if (job.intensity[i] >= rel_cut) keep.push_back(i);
+                if (!opts.retain_ms2_peaks) {
+                    std::vector<double>().swap(job.mz);
+                    std::vector<double>().swap(job.intensity);
+                    job.has_decoded_peaks = false;
+                } else {
+                    // ISF pruning
+                    if (!job.mz.empty() && (opts.isf_min_relative_intensity > 0.0 ||
+                        (opts.isf_max_peaks > 0 && static_cast<int>(job.mz.size()) > opts.isf_max_peaks))) {
+                        double pmax = 0.0;
+                        for (double v : job.intensity) if (v > pmax) pmax = v;
+                        double rel_cut = pmax * opts.isf_min_relative_intensity;
+                        ws.tmp_keep.clear();
+                        if (ws.tmp_keep.capacity() < job.mz.size()) ws.tmp_keep.reserve(job.mz.size());
+                        for (size_t i = 0; i < job.mz.size(); ++i) {
+                            if (job.intensity[i] >= rel_cut) ws.tmp_keep.push_back(i);
+                        }
+                        if (opts.isf_max_peaks > 0 && static_cast<int>(ws.tmp_keep.size()) > opts.isf_max_peaks) {
+                            std::stable_sort(ws.tmp_keep.begin(), ws.tmp_keep.end(), [&](size_t a, size_t b) {
+                                return job.intensity[a] > job.intensity[b];
+                            });
+                            ws.tmp_keep.resize(static_cast<size_t>(opts.isf_max_peaks));
+                            std::sort(ws.tmp_keep.begin(), ws.tmp_keep.end());
+                        }
+                        ws.tmp_km.resize(ws.tmp_keep.size());
+                        ws.tmp_ky.resize(ws.tmp_keep.size());
+                        for (size_t i = 0; i < ws.tmp_keep.size(); ++i) {
+                            ws.tmp_km[i] = job.mz[ws.tmp_keep[i]];
+                            ws.tmp_ky[i] = job.intensity[ws.tmp_keep[i]];
+                        }
+                        job.mz.swap(ws.tmp_km);
+                        job.intensity.swap(ws.tmp_ky);
                     }
-                    if (opts.isf_max_peaks > 0 && static_cast<int>(keep.size()) > opts.isf_max_peaks) {
-                        std::stable_sort(keep.begin(), keep.end(), [&](size_t a, size_t b) {
-                            return job.intensity[a] > job.intensity[b];
-                        });
-                        keep.resize(static_cast<size_t>(opts.isf_max_peaks));
-                        std::sort(keep.begin(), keep.end());
-                    }
-                    std::vector<double> km(keep.size()), ky(keep.size());
-                    for (size_t i = 0; i < keep.size(); ++i) {
-                        km[i] = job.mz[keep[i]];
-                        ky[i] = job.intensity[keep[i]];
-                    }
-                    job.mz.swap(km);
-                    job.intensity.swap(ky);
+                    job.has_decoded_peaks = true;
                 }
-                job.has_decoded_peaks = true;
             } else {
                 double fsum = 0.0;
                 for (double v : job.intensity) fsum += v;
                 if (!std::isfinite(fsum)) throw std::runtime_error("MS2 summed fragment intensity overflow");
                 job.fragment_intensity = fsum;
                 if (opts.decode_ms2) {
-                    job.has_decoded_peaks = true;
+                    job.peak_count = static_cast<int32_t>(job.mz.size());
+                    if (opts.retain_ms2_peaks) {
+                        job.has_decoded_peaks = true;
+                    } else {
+                        std::vector<double>().swap(job.mz);
+                        std::vector<double>().swap(job.intensity);
+                        job.has_decoded_peaks = false;
+                    }
                 } else {
-                    job.mz.clear();
-                    job.intensity.clear();
+                    std::vector<double>().swap(job.mz);
+                    std::vector<double>().swap(job.intensity);
                     job.has_decoded_peaks = false;
                 }
             }
@@ -2671,6 +2836,7 @@ static void decode_one_job(RawSpectrumJob& job, const ReadOptions& opts, z_strea
         // Release raw base64 strings immediately inside thread!
         job.arrays.clear();
         job.arrays.shrink_to_fit();
+        ws.trim_oversized();
     } catch (const std::exception& e) {
         job.error = e.what();
     }
@@ -3222,6 +3388,11 @@ static std::unique_ptr<DecodedFile> read_file_core(
     bool* out_acq_complete
 ) {
     auto out = std::make_unique<DecodedFile>();
+    out->spill_bytes = opts.ms1_spill_bytes;
+    out->temp_dir = opts.temp_dir;
+    out->ms1.data.configure(2, opts.ms1_spill_bytes, opts.temp_dir, "mcx_ms1_");
+    out->ms2_peaks.configure(2, opts.ms1_spill_bytes, opts.temp_dir, "mcx_ms2_");
+    out->profile_cache.data.configure(3, opts.ms1_spill_bytes, opts.temp_dir, "mcx_prof_");
     XmlStream xs(path);
 
     bool is_mzml = false;
@@ -3261,11 +3432,20 @@ static std::unique_ptr<DecodedFile> read_file_core(
 
     int32_t last_ms1_pos = -1, last_ms1_neg = -1, last_ms1_unk = -1;
 
-    // Batch parallel decode queue
+    // Batch parallel decode queue + persistent worker pool
+    const int pool_threads = std::max(1, opts.decode_threads);
+    FixedThreadPool decode_pool(pool_threads);
+    std::vector<DecodeWorkerState> worker_states(static_cast<size_t>(pool_threads));
+    ProfileScratch commit_prof_sc;
+    std::vector<double> commit_cmz, commit_cy, commit_cthr;
+
     std::vector<RawSpectrumJob> batch;
     size_t batch_payload_bytes = 0;
-    const size_t BATCH_MAX_ITEMS = 256;
-    const size_t BATCH_MAX_BYTES = xs.is_mmap() ? (64ULL << 20) : (32ULL << 20);
+    size_t batch_est_points = 0;
+    const size_t BATCH_MAX_ITEMS = 128;
+    const size_t BATCH_MAX_BYTES = 32ULL << 20;
+    const size_t BATCH_MAX_EST_POINTS =
+        std::max<size_t>(4000000ULL, static_cast<size_t>(pool_threads) * 1000000ULL);
 
     auto handle_read_error = [&](const std::string& msg, bool from_ms2) {
         if (!acq_ptr) throw std::runtime_error(msg);
@@ -3275,6 +3455,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
             if (out_read_error && out_read_error->empty()) *out_read_error = msg;
             batch.clear();
             batch_payload_bytes = 0;
+            batch_est_points = 0;
         }
     };
 
@@ -3292,24 +3473,28 @@ static std::unique_ptr<DecodedFile> read_file_core(
             decode_aborted = true;
             batch.clear();
             batch_payload_bytes = 0;
+            batch_est_points = 0;
             return true;
         }
         deferred_ms2.clear();
         out->ms2.clear();
-        out->ms2_mz.clear();
-        out->ms2_int.clear();
+        out->ms2_peaks.clear();
+        out->ms2_peaks.configure(2, opts.ms1_spill_bytes, opts.temp_dir, "mcx_ms2_");
         if (!batch.empty()) {
             std::vector<RawSpectrumJob> kept;
             kept.reserve(batch.size());
             size_t kept_bytes = 0;
+            size_t kept_pts = 0;
             for (auto& j : batch) {
                 if (j.level != 2) {
                     for (const auto& a : j.arrays) kept_bytes += a.size();
+                    if (j.expected_len > 0) kept_pts += static_cast<size_t>(j.expected_len);
                     kept.push_back(std::move(j));
                 }
             }
             batch.swap(kept);
             batch_payload_bytes = kept_bytes;
+            batch_est_points = kept_pts;
         }
         return false;
     };
@@ -3322,11 +3507,11 @@ static std::unique_ptr<DecodedFile> read_file_core(
             it.ms2_rec.prev_ms1_pos = last_ms1_pos;
             it.ms2_rec.prev_ms1_neg = last_ms1_neg;
             it.ms2_rec.prev_ms1_unk = last_ms1_unk;
-            if (it.ms2_rec.has_peaks) {
-                it.ms2_rec.peak_start = static_cast<int64_t>(out->ms2_mz.size());
-                out->ms2_mz.insert(out->ms2_mz.end(), it.mz.begin(), it.mz.end());
-                out->ms2_int.insert(out->ms2_int.end(), it.intensity.begin(), it.intensity.end());
-                it.ms2_rec.peak_stop = static_cast<int64_t>(out->ms2_mz.size());
+            if (it.ms2_rec.has_peaks && opts.retain_ms2_peaks) {
+                it.ms2_rec.peak_rec_idx = static_cast<int32_t>(out->ms2_peaks.n_records());
+                out->ms2_peaks.append(it.mz.data(), it.intensity.data(), nullptr, it.mz.size());
+            } else {
+                it.ms2_rec.peak_rec_idx = -1;
             }
             out->ms2.push_back(std::move(it.ms2_rec));
         } else {
@@ -3346,25 +3531,29 @@ static std::unique_ptr<DecodedFile> read_file_core(
                 it.raw_dropped, it.raw_point_count, it.raw_obs_lo, it.raw_obs_hi
             );
             if (opts.inline_profile_centroid && all_prof_cached) {
-                if (out->profile_cache.offsets.empty()) out->profile_cache.offsets.push_back(0);
                 if (!it.centroided) {
                     any_prof_scan = true;
                     if (it.has_prof_cache) {
-                        out->profile_cache.mz.insert(out->profile_cache.mz.end(), it.prof_cmz.begin(), it.prof_cmz.end());
-                        out->profile_cache.intensity.insert(out->profile_cache.intensity.end(), it.prof_cy.begin(), it.prof_cy.end());
-                        out->profile_cache.thr.insert(out->profile_cache.thr.end(), it.prof_cthr.begin(), it.prof_cthr.end());
+                        out->profile_cache.data.append(
+                            it.prof_cmz.data(), it.prof_cy.data(), it.prof_cthr.data(), it.prof_cmz.size()
+                        );
                     } else {
-                        std::vector<double> base_raw, cmz, cy, cthr;
-                        profile_baseline_bins_cpp(it.mz.data(), it.intensity.data(), it.mz.size(), opts.noise_window_da, base_raw);
-                        centroid_profile_cpp(it.mz.data(), it.intensity.data(), base_raw.data(), base_raw.data(),
-                                             it.mz.size(), opts.profile_min_points, opts.profile_gap_factor, cmz, cy, cthr);
-                        out->profile_cache.mz.insert(out->profile_cache.mz.end(), cmz.begin(), cmz.end());
-                        out->profile_cache.intensity.insert(out->profile_cache.intensity.end(), cy.begin(), cy.end());
-                        out->profile_cache.thr.insert(out->profile_cache.thr.end(), cthr.begin(), cthr.end());
+                        profile_baseline_bins_cpp(
+                            it.mz.data(), it.intensity.data(), it.mz.size(), opts.noise_window_da,
+                            commit_prof_sc.base_raw, &commit_prof_sc.bin_scratch
+                        );
+                        centroid_profile_cpp(
+                            it.mz.data(), it.intensity.data(), commit_prof_sc.base_raw.data(),
+                            commit_prof_sc.base_raw.data(), it.mz.size(),
+                            opts.profile_min_points, opts.profile_gap_factor,
+                            commit_cmz, commit_cy, commit_cthr, &commit_prof_sc
+                        );
+                        out->profile_cache.data.append(
+                            commit_cmz.data(), commit_cy.data(), commit_cthr.data(), commit_cmz.size()
+                        );
                     }
-                }
-                if (all_prof_cached) {
-                    out->profile_cache.offsets.push_back(static_cast<int64_t>(out->profile_cache.mz.size()));
+                } else {
+                    out->profile_cache.data.append(nullptr, nullptr, nullptr, 0);
                 }
             }
         }
@@ -3401,35 +3590,22 @@ static std::unique_ptr<DecodedFile> read_file_core(
         if (batch.empty() || decode_aborted) {
             batch.clear();
             batch_payload_bytes = 0;
+            batch_est_points = 0;
             return;
         }
-        int nthreads = std::max(1, std::min<int>(opts.decode_threads, static_cast<int>(batch.size())));
+        int nthreads = std::max(1, std::min<int>(pool_threads, static_cast<int>(batch.size())));
         if (nthreads == 1) {
-            z_stream zs{};
-            if (inflateInit(&zs) != Z_OK) throw std::runtime_error("zlib inflateInit failed");
-            std::vector<uint8_t> b64_buf, z_buf;
-            std::string clean_buf;
-            for (auto& job : batch) decode_one_job(job, opts, zs, b64_buf, z_buf, clean_buf);
-            inflateEnd(&zs);
+            for (auto& job : batch) decode_one_job(job, opts, worker_states[0]);
         } else {
             std::atomic<size_t> next_idx{0};
-            std::vector<std::thread> workers;
-            workers.reserve(static_cast<size_t>(nthreads));
-            for (int t = 0; t < nthreads; ++t) {
-                workers.emplace_back([&]() {
-                    z_stream zs{};
-                    if (inflateInit(&zs) != Z_OK) return;
-                    std::vector<uint8_t> b64_buf, z_buf;
-                    std::string clean_buf;
-                    while (true) {
-                        size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                        if (idx >= batch.size()) break;
-                        decode_one_job(batch[idx], opts, zs, b64_buf, z_buf, clean_buf);
-                    }
-                    inflateEnd(&zs);
-                });
-            }
-            for (auto& th : workers) th.join();
+            decode_pool.run(nthreads, [&](int wid) {
+                auto& ws = worker_states[static_cast<size_t>(wid)];
+                while (true) {
+                    size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= batch.size()) break;
+                    decode_one_job(batch[idx], opts, ws);
+                }
+            });
         }
         // Commit in deterministic acquisition order
         for (auto& job : batch) {
@@ -3545,6 +3721,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
         }
         batch.clear();
         batch_payload_bytes = 0;
+        batch_est_points = 0;
     };
 
     // State for mzML spectrum parsing
@@ -3622,6 +3799,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
                     decode_aborted = true;
                     batch.clear();
                     batch_payload_bytes = 0;
+                    batch_est_points = 0;
                     return;
                 }
             }
@@ -3695,8 +3873,12 @@ static std::unique_ptr<DecodedFile> read_file_core(
                 batch_payload_bytes += peaks_arr->size();
                 job.arrays.push_back(std::move(*peaks_arr));
             }
+            if (job.expected_len > 0) batch_est_points += static_cast<size_t>(job.expected_len);
             batch.push_back(std::move(job));
-            if (batch.size() >= BATCH_MAX_ITEMS || batch_payload_bytes >= BATCH_MAX_BYTES) flush_batch();
+            if (batch.size() >= BATCH_MAX_ITEMS || batch_payload_bytes >= BATCH_MAX_BYTES ||
+                batch_est_points >= BATCH_MAX_EST_POINTS) {
+                flush_batch();
+            }
         } catch (const std::exception& e) {
             handle_read_error(e.what(), is_lv2);
         }
@@ -3745,6 +3927,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
                     decode_aborted = true;
                     batch.clear();
                     batch_payload_bytes = 0;
+                    batch_est_points = 0;
                     return;
                 }
             }
@@ -3832,9 +4015,13 @@ static std::unique_ptr<DecodedFile> read_file_core(
                 }
             }
             for (const auto& a : sp_arrays) batch_payload_bytes += a.size();
+            if (job.expected_len > 0) batch_est_points += static_cast<size_t>(job.expected_len);
             job.arrays = std::move(sp_arrays);
             batch.push_back(std::move(job));
-            if (batch.size() >= BATCH_MAX_ITEMS || batch_payload_bytes >= BATCH_MAX_BYTES) flush_batch();
+            if (batch.size() >= BATCH_MAX_ITEMS || batch_payload_bytes >= BATCH_MAX_BYTES ||
+                batch_est_points >= BATCH_MAX_EST_POINTS) {
+                flush_batch();
+            }
         } catch (const std::exception& e) {
             handle_read_error(e.what(), is_lv2);
         }
@@ -3845,6 +4032,25 @@ static std::unique_ptr<DecodedFile> read_file_core(
     bool stopped_early_for_dia = false;
 
     while (true) {
+        if (xs.pending_unmap_bytes() >= (8ULL << 20)) {
+            size_t safe = xs.pos();
+            const char* base = xs.base_ptr();
+            for (const auto& j : batch) {
+                for (const auto& a : j.arrays) {
+                    if (a.raw_ptr) {
+                        size_t off = static_cast<size_t>(a.raw_ptr - base);
+                        if (off < safe) safe = off;
+                    }
+                }
+            }
+            for (const auto& a : sp_arrays) {
+                if (a.raw_ptr) {
+                    size_t off = static_cast<size_t>(a.raw_ptr - base);
+                    if (off < safe) safe = off;
+                }
+            }
+            xs.release_up_to(safe);
+        }
         int kind = 0;
         try {
             kind = xs.next_tag(tag, attrs);
@@ -4352,13 +4558,15 @@ static std::unique_ptr<DecodedFile> read_file_core(
                 });
                 im_det.flush(commit_final);
                 out->ms1.finalize_storage();
+                out->ms2_peaks.finalize();
                 if (opts.inline_profile_centroid && all_prof_cached && any_prof_scan) {
+                    out->profile_cache.data.finalize();
                     out->profile_cache.noise_window_da = opts.noise_window_da;
                     out->profile_cache.profile_min_points = opts.profile_min_points;
                     out->profile_cache.profile_gap_factor = opts.profile_gap_factor;
                     out->profile_cache.valid = true;
                 } else {
-                    out->profile_cache = ProfileCentroidCache{};
+                    out->profile_cache.clear();
                 }
             }
         } catch (const std::exception& e) {
@@ -4456,80 +4664,104 @@ bool DecodedFile::ensure_profile_cache(
         return true;
     }
     size_t n_scans = ms1.n_scans();
-    std::vector<size_t> prof_scans;
+    bool has_prof = false;
     for (size_t s = 0; s < n_scans; ++s) {
-        if (!ms1.centroided[s]) prof_scans.push_back(s);
+        if (!ms1.centroided[s]) { has_prof = true; break; }
     }
-    if (prof_scans.empty()) return false;
-    profile_cache.valid = false;
-    profile_cache.offsets.assign(n_scans + 1, 0);
-    profile_cache.mz.clear();
-    profile_cache.intensity.clear();
-    profile_cache.thr.clear();
-    const double* all_mz = ms1.mz_data();
-    const double* all_int = ms1.int_data();
+    if (!has_prof) return false;
 
-    if (n_threads > 1 && prof_scans.size() >= 16) {
-        struct ProfOut { std::vector<double> mz, y, thr; };
-        std::vector<ProfOut> results(prof_scans.size());
-        std::atomic<size_t> nxt{0};
-        int nt = std::min<int>(n_threads, static_cast<int>(prof_scans.size()));
-        std::vector<std::thread> ths;
-        ths.reserve(static_cast<size_t>(nt));
-        for (int t = 0; t < nt; ++t) {
-            ths.emplace_back([&]() {
-                std::vector<double> base_raw;
+    profile_cache.clear();
+    profile_cache.data.configure(3, spill_bytes, temp_dir, "mcx_prof_");
+
+    int pool_threads = std::max(1, n_threads);
+    FixedThreadPool pool(pool_threads);
+    std::vector<ProfileScratch> worker_sc(static_cast<size_t>(pool_threads));
+    const size_t BATCH_MAX_SCANS = 64;
+    const size_t BATCH_MAX_POINTS =
+        std::max<size_t>(2000000ULL, static_cast<size_t>(pool_threads) * 500000ULL);
+    struct ProfOut { std::vector<double> mz, y, thr; };
+    std::vector<ProfOut> results;
+    std::vector<double> ms1_batch_buf;
+    const auto& offs = ms1.offsets();
+
+    for (size_t b0 = 0; b0 < n_scans; ) {
+        size_t b1 = b0;
+        size_t b_pts = 0;
+        size_t prof_in_batch = 0;
+        while (b1 < n_scans && (b1 - b0) < BATCH_MAX_SCANS) {
+            size_t sp = static_cast<size_t>(offs[b1 + 1] - offs[b1]);
+            if (b1 > b0 && b_pts + sp > BATCH_MAX_POINTS) break;
+            b_pts += sp;
+            if (!ms1.centroided[b1]) ++prof_in_batch;
+            ++b1;
+        }
+        size_t bsz = b1 - b0;
+        if (prof_in_batch == 0) {
+            for (size_t s = b0; s < b1; ++s) {
+                profile_cache.data.append(nullptr, nullptr, nullptr, 0);
+            }
+            b0 = b1;
+            continue;
+        }
+        if (ms1.spilled()) {
+            ms1.read_batch(b0, b1, ms1_batch_buf);
+        }
+        if (pool_threads > 1 && prof_in_batch >= 4) {
+            results.resize(bsz);
+            std::atomic<size_t> nxt{0};
+            int nt = std::min<int>(pool_threads, static_cast<int>(prof_in_batch));
+            pool.run(nt, [&](int wid) {
+                auto& sc = worker_sc[static_cast<size_t>(wid)];
                 while (true) {
                     size_t k = nxt.fetch_add(1, std::memory_order_relaxed);
-                    if (k >= prof_scans.size()) break;
-                    size_t s = prof_scans[k];
-                    int64_t o0 = ms1.offsets[s], o1 = ms1.offsets[s + 1];
-                    size_t n = static_cast<size_t>(o1 - o0);
-                    profile_baseline_bins_cpp(all_mz + o0, all_int + o0, n, noise_window_da, base_raw);
+                    if (k >= bsz) break;
+                    size_t s = b0 + k;
+                    if (ms1.centroided[s]) continue;
+                    const double* smz = nullptr;
+                    const double* sy = nullptr;
+                    size_t n = 0;
+                    ms1.batch_slice(s, b0, ms1_batch_buf, smz, sy, n);
+                    profile_baseline_bins_cpp(smz, sy, n, noise_window_da, sc.base_raw, &sc.bin_scratch);
                     centroid_profile_cpp(
-                        all_mz + o0, all_int + o0, base_raw.data(), base_raw.data(), n,
+                        smz, sy, sc.base_raw.data(), sc.base_raw.data(), n,
                         profile_min_points, profile_gap_factor,
-                        results[k].mz, results[k].y, results[k].thr
+                        results[k].mz, results[k].y, results[k].thr, &sc
                     );
                 }
             });
-        }
-        for (auto& th : ths) th.join();
-        size_t tot = 0;
-        for (const auto& r : results) tot += r.mz.size();
-        profile_cache.mz.reserve(tot);
-        profile_cache.intensity.reserve(tot);
-        profile_cache.thr.reserve(tot);
-        size_t pk = 0;
-        for (size_t s = 0; s < n_scans; ++s) {
-            profile_cache.offsets[s] = static_cast<int64_t>(profile_cache.mz.size());
-            if (pk < prof_scans.size() && prof_scans[pk] == s) {
-                profile_cache.mz.insert(profile_cache.mz.end(), results[pk].mz.begin(), results[pk].mz.end());
-                profile_cache.intensity.insert(profile_cache.intensity.end(), results[pk].y.begin(), results[pk].y.end());
-                profile_cache.thr.insert(profile_cache.thr.end(), results[pk].thr.begin(), results[pk].thr.end());
-                ++pk;
+            for (size_t k = 0; k < bsz; ++k) {
+                size_t s = b0 + k;
+                if (!ms1.centroided[s]) {
+                    profile_cache.data.append(
+                        results[k].mz.data(), results[k].y.data(), results[k].thr.data(), results[k].mz.size()
+                    );
+                } else {
+                    profile_cache.data.append(nullptr, nullptr, nullptr, 0);
+                }
+            }
+        } else {
+            auto& sc = worker_sc[0];
+            std::vector<double> cmz, cy, cthr;
+            for (size_t s = b0; s < b1; ++s) {
+                if (!ms1.centroided[s]) {
+                    const double* smz = nullptr;
+                    const double* sy = nullptr;
+                    size_t n = 0;
+                    ms1.batch_slice(s, b0, ms1_batch_buf, smz, sy, n);
+                    profile_baseline_bins_cpp(smz, sy, n, noise_window_da, sc.base_raw, &sc.bin_scratch);
+                    centroid_profile_cpp(
+                        smz, sy, sc.base_raw.data(), sc.base_raw.data(), n,
+                        profile_min_points, profile_gap_factor, cmz, cy, cthr, &sc
+                    );
+                    profile_cache.data.append(cmz.data(), cy.data(), cthr.data(), cmz.size());
+                } else {
+                    profile_cache.data.append(nullptr, nullptr, nullptr, 0);
+                }
             }
         }
-        profile_cache.offsets[n_scans] = static_cast<int64_t>(profile_cache.mz.size());
-    } else {
-        std::vector<double> base_raw, cmz, cy, cthr;
-        for (size_t s = 0; s < n_scans; ++s) {
-            profile_cache.offsets[s] = static_cast<int64_t>(profile_cache.mz.size());
-            if (!ms1.centroided[s]) {
-                int64_t o0 = ms1.offsets[s], o1 = ms1.offsets[s + 1];
-                size_t n = static_cast<size_t>(o1 - o0);
-                profile_baseline_bins_cpp(all_mz + o0, all_int + o0, n, noise_window_da, base_raw);
-                centroid_profile_cpp(
-                    all_mz + o0, all_int + o0, base_raw.data(), base_raw.data(), n,
-                    profile_min_points, profile_gap_factor, cmz, cy, cthr
-                );
-                profile_cache.mz.insert(profile_cache.mz.end(), cmz.begin(), cmz.end());
-                profile_cache.intensity.insert(profile_cache.intensity.end(), cy.begin(), cy.end());
-                profile_cache.thr.insert(profile_cache.thr.end(), cthr.begin(), cthr.end());
-            }
-        }
-        profile_cache.offsets[n_scans] = static_cast<int64_t>(profile_cache.mz.size());
+        b0 = b1;
     }
+    profile_cache.data.finalize();
     profile_cache.noise_window_da = noise_window_da;
     profile_cache.profile_min_points = profile_min_points;
     profile_cache.profile_gap_factor = profile_gap_factor;

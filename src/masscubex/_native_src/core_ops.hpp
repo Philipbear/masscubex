@@ -101,20 +101,24 @@ struct PilotPolResult {
     int64_t invalid_scans = 0;
 };
 
-// Post-filter MS1 centroids for one polarity, with O(log N) mz-sorted index!
+struct SortedPt {
+    double mz;
+    double intensity;
+    int32_t scan;
+};
+
+// Post-filter MS1 centroids for one polarity, sorted in-place by m/z (24 B/pt peak & resident).
 struct PostFilterPol {
     std::vector<double> scan_rts;
-    std::vector<int64_t> starts;
-    std::vector<int64_t> stops;
-    std::vector<double> pts_mz;
-    std::vector<double> pts_int;
-    // mz-sorted index for O(log N) EIC & bleed queries!
-    std::vector<double> sorted_mz;
-    std::vector<int32_t> sorted_scan;
-    std::vector<double> sorted_int;
+    std::vector<SortedPt> pts;
     bool index_built = false;
 
-    void build_mz_index();
+    void build_mz_index(int n_threads = 1);
+    void clear() {
+        std::vector<double>().swap(scan_rts);
+        std::vector<SortedPt>().swap(pts);
+        index_built = false;
+    }
 };
 
 struct DiscardedSpanCpp {
@@ -232,6 +236,7 @@ struct ExtractedState {
     int64_t peak_active_traces = 0;
     int64_t peak_live_nodes = 0;
     int64_t discarded_bleed_features = 0;
+    int64_t discarded_spans_count = 0;
     std::vector<int8_t> ms1_polarities;
 };
 

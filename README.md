@@ -147,10 +147,12 @@ server, GCC 14.3, Python 3.12):
   1.71 GiB total): **9.90 s** matched (`0.155 s/file`, `173 MB/s`, **~215×**
   throughput vs single-worker boosted upstream) and **10.36 s** with full
   defaults (`0.162 s/file`, `165 MB/s`).
-- **Large multi-gigabyte files** (8 threads): 10.8 GiB / 1.26B-point profile
-  mzML in **30.9 s** (`350 MB/s`, 0 bytes spilled to disk), 12.5 GiB / 1.42B-point
-  profile mzML in **42.5 s** (`294 MB/s`, 0 bytes spilled), and 4.05 GiB /
-  1.27M-spectrum IM+PASEF mzML in **61.0 s** (`11.0×–16.7×` faster than v0.18.0).
+- **Large multi-gigabyte files & bounded streaming RSS**: 11.3 GB / 1.26B-point
+  profile mzML (**~351 MB** peak RSS), 13.1 GB / 1.42B-point profile mzML
+  (**~377 MB** peak RSS), and 4.26 GB / 1.27M-spectrum (788k MS2) IM+PASEF mzML
+  (**~821 MB** peak RSS) — streaming with sliding-prefix `munmap`, bounded
+  `pread()` spill stores (`--scan-cache-mb`), and in-place EIC indexing
+  (`11.0×–16.7×` faster than v0.18.0).
 
 Set `MASSCUBEX_DECODE_THREADS=N` to tune single-file parallelism (default up to
 8; automatically pinned to 1 per worker in multi-worker batches) or

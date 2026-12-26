@@ -141,6 +141,11 @@ def _build_read_opts(runtime_config, *, temp_dir):
         "profile_gap_factor": float(runtime_config.profile_gap_factor),
         "isf_min_relative_intensity": float(runtime_config.isf_min_relative_intensity),
         "isf_max_peaks": int(runtime_config.isf_max_peaks),
+        "retain_ms2_peaks": bool(
+            runtime_config.associate_ms2
+            and runtime_config.group_ions
+            and runtime_config.group_isf
+        ),
         "inline_profile_centroid": bool(inline_prof),
         "drop_raw_profile_if_no_ms2": True,
         "ms1_spill_bytes": spill_bytes,
@@ -411,6 +416,7 @@ def run_native_pipeline_from_decoded(
             "group_min_correlation": float(runtime_config.group_min_correlation),
             "do_eic_bleed": bool(do_eic_bleed),
             "round_floats": output_format == "parquet",
+            "consume_decoded": True,
             "n_threads": _decode_threads(),
             "adducts": [_adduct_tuple(r) for r in rules],
             "default_pos": _adduct_tuple(cat[1]),
