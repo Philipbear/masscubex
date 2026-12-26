@@ -32,22 +32,19 @@ public:
         if (n_threads_ > 1) {
             workers_.reserve(static_cast<size_t>(n_threads_ - 1));
             worker_excs_.resize(static_cast<size_t>(n_threads_));
-            for (int t = 1; t < n_threads_; ++t) {
-                workers_.emplace_back([this, t]() { worker_loop(t); });
+            try {
+                for (int t = 1; t < n_threads_; ++t) {
+                    workers_.emplace_back([this, t]() { worker_loop(t); });
+                }
+            } catch (...) {
+                shutdown_workers();
+                throw;
             }
         }
     }
 
     ~FixedThreadPool() {
-        if (!workers_.empty()) {
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                stop_ = true;
-                ++epoch_;
-            }
-            cv_start_.notify_all();
-            for (auto& w : workers_) w.join();
-        }
+        shutdown_workers();
     }
 
     FixedThreadPool(const FixedThreadPool&) = delete;
@@ -92,6 +89,21 @@ public:
     }
 
 private:
+    void shutdown_workers() noexcept {
+        if (!workers_.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true;
+                ++epoch_;
+            }
+            cv_start_.notify_all();
+            for (auto& w : workers_) {
+                if (w.joinable()) w.join();
+            }
+            workers_.clear();
+        }
+    }
+
     void worker_loop(int wid) {
         uint64_t my_epoch = 0;
         while (true) {

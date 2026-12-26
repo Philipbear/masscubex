@@ -229,41 +229,65 @@ void merge_centroids_cpp(
 // ============================================================================
 
 static int make_unlinked_temp(const std::string& temp_dir, const std::string& prefix) {
-    std::string tmpl = temp_dir.empty()
-                           ? ("/tmp/" + prefix + "XXXXXX")
-                           : (temp_dir + "/." + prefix + "XXXXXX");
+    std::string base = temp_dir;
+    if (base.empty()) {
+        const char* env_tmp = std::getenv("TMPDIR");
+        base = (env_tmp && env_tmp[0] != '\0') ? std::string(env_tmp) : std::string("/tmp");
+    }
+    while (base.size() > 1 && base.back() == '/') base.pop_back();
+    std::string tmpl = base + "/." + prefix + "XXXXXX";
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back('\0');
     int fd = mkstemp(buf.data());
-    if (fd < 0) throw std::runtime_error("Failed to create temporary backing file");
+    if (fd < 0) {
+        int err = errno;
+        throw std::runtime_error(
+            "Failed to create temporary backing file in " + base + ": " + std::strerror(err)
+        );
+    }
     unlink(buf.data());
     return fd;
 }
+
+static constexpr size_t IO_CHUNK_LIMIT = 1ULL << 30;  // 1 GiB (< INT_MAX for macOS read/write/pread)
 
 static void write_all(int fd, const void* data, size_t bytes) {
     const char* p = static_cast<const char*>(data);
     size_t left = bytes;
     while (left > 0) {
+        size_t chunk = std::min(left, IO_CHUNK_LIMIT);
         ssize_t w = 0;
         do {
-            w = write(fd, p, left);
+            w = write(fd, p, chunk);
         } while (w < 0 && errno == EINTR);
-        if (w <= 0) throw std::runtime_error("Failed writing temporary backing file");
+        if (w <= 0) {
+            int err = (w < 0) ? errno : EIO;
+            throw std::runtime_error(
+                std::string("Failed writing temporary backing file: ") + std::strerror(err)
+            );
+        }
         p += w;
         left -= static_cast<size_t>(w);
     }
 }
 
 static void pread_all(int fd, void* data, size_t bytes, off_t offset) {
+    if (fd < 0) throw std::runtime_error("Temporary backing file has been released");
     char* p = static_cast<char*>(data);
     size_t left = bytes;
     off_t cur_off = offset;
     while (left > 0) {
+        size_t chunk = std::min(left, IO_CHUNK_LIMIT);
         ssize_t r = 0;
         do {
-            r = pread(fd, p, left, cur_off);
+            r = pread(fd, p, chunk, cur_off);
         } while (r < 0 && errno == EINTR);
-        if (r <= 0) throw std::runtime_error("Failed reading temporary backing file");
+        if (r <= 0) {
+            int err = (r < 0) ? errno : EIO;
+            throw std::runtime_error(
+                std::string("Failed reading temporary backing file: ") + std::strerror(err)
+            );
+        }
         p += r;
         cur_off += r;
         left -= static_cast<size_t>(r);
@@ -351,18 +375,26 @@ void SpillableScanStore::append(const double* c0, const double* c1, const double
     if (offsets.empty()) offsets.push_back(0);
     size_t new_total = total_points + n;
     if (!spilled && spill_threshold > 0 && new_total * n_cols * sizeof(double) > spill_threshold) {
-        fd = make_unlinked_temp(temp_dir, temp_prefix);
-        wbuf.reserve(SPILL_WBUF_BYTES);
-        size_t n_prev = offsets.size() - 1;
-        for (size_t r = 0; r < n_prev; ++r) {
-            int64_t o0 = offsets[r];
-            int64_t o1 = offsets[r + 1];
-            size_t rn = static_cast<size_t>(o1 - o0);
-            if (rn > 0) {
-                write_buffered(col0.data() + o0, rn * sizeof(double));
-                write_buffered(col1.data() + o0, rn * sizeof(double));
-                if (n_cols == 3) write_buffered(col2.data() + o0, rn * sizeof(double));
+        int new_fd = make_unlinked_temp(temp_dir, temp_prefix);
+        fd = new_fd;
+        try {
+            wbuf.reserve(SPILL_WBUF_BYTES);
+            size_t n_prev = offsets.size() - 1;
+            for (size_t r = 0; r < n_prev; ++r) {
+                int64_t o0 = offsets[r];
+                int64_t o1 = offsets[r + 1];
+                size_t rn = static_cast<size_t>(o1 - o0);
+                if (rn > 0) {
+                    write_buffered(col0.data() + o0, rn * sizeof(double));
+                    write_buffered(col1.data() + o0, rn * sizeof(double));
+                    if (n_cols == 3) write_buffered(col2.data() + o0, rn * sizeof(double));
+                }
             }
+        } catch (...) {
+            wbuf.clear();
+            close(fd);
+            fd = -1;
+            throw;
         }
         std::vector<double>().swap(col0);
         std::vector<double>().swap(col1);
@@ -2524,6 +2556,8 @@ struct RawSpectrumJob {
     std::vector<double> mz;
     std::vector<double> intensity;
     bool has_prof_cache = false;
+    bool has_preproc_cache = false;
+    bool has_pilot_cache = false;
     bool raw_dropped = false;
     size_t raw_point_count = 0;
     double raw_obs_lo = std::numeric_limits<double>::quiet_NaN();
@@ -2531,6 +2565,13 @@ struct RawSpectrumJob {
     std::vector<double> prof_cmz;
     std::vector<double> prof_cy;
     std::vector<double> prof_cthr;
+    std::vector<double> preproc_mz;
+    std::vector<double> preproc_y;
+    std::vector<double> preproc_thr;
+    std::vector<double> pilot_mz;
+    std::vector<double> pilot_y;
+    std::vector<double> pilot_flags;
+    std::vector<int64_t> pilot_counts;
     double fragment_intensity = std::numeric_limits<double>::quiet_NaN();
     int32_t peak_count = -1;
     bool has_decoded_peaks = false;
@@ -2545,7 +2586,8 @@ struct DecodeWorkerState {
     std::string clean_buf;
     ProfileScratch prof_sc;
     std::vector<double> tmp_mz, tmp_y, tmp_thr, tmp_km, tmp_ky;
-    std::vector<size_t> tmp_keep;
+    std::vector<double> tmp_est_thr, tmp_est_sc, tmp_kmz, tmp_kthr, tmp_vbuf;
+    std::vector<size_t> tmp_keep, tmp_sel_idx, tmp_cuts;
 
     DecodeWorkerState() {
         if (inflateInit(&zs) != Z_OK) throw std::runtime_error("zlib inflateInit failed");
@@ -2568,15 +2610,28 @@ struct DecodeWorkerState {
           tmp_thr(std::move(o.tmp_thr)),
           tmp_km(std::move(o.tmp_km)),
           tmp_ky(std::move(o.tmp_ky)),
-          tmp_keep(std::move(o.tmp_keep)) {
+          tmp_est_thr(std::move(o.tmp_est_thr)),
+          tmp_est_sc(std::move(o.tmp_est_sc)),
+          tmp_kmz(std::move(o.tmp_kmz)),
+          tmp_kthr(std::move(o.tmp_kthr)),
+          tmp_vbuf(std::move(o.tmp_vbuf)),
+          tmp_keep(std::move(o.tmp_keep)),
+          tmp_sel_idx(std::move(o.tmp_sel_idx)),
+          tmp_cuts(std::move(o.tmp_cuts)) {
         o.zs_init = false;
     }
 
     void trim_oversized() {
         constexpr size_t LIM_BYTES = 16ULL << 20;
+        constexpr size_t LIM_DOUBLES = LIM_BYTES / sizeof(double);
         if (b64_buf.capacity() > LIM_BYTES) std::vector<uint8_t>().swap(b64_buf);
         if (z_buf.capacity() > LIM_BYTES) std::vector<uint8_t>().swap(z_buf);
         if (clean_buf.capacity() > LIM_BYTES) std::string().swap(clean_buf);
+        if (tmp_mz.capacity() > LIM_DOUBLES) std::vector<double>().swap(tmp_mz);
+        if (tmp_y.capacity() > LIM_DOUBLES) std::vector<double>().swap(tmp_y);
+        if (tmp_thr.capacity() > LIM_DOUBLES) std::vector<double>().swap(tmp_thr);
+        if (tmp_est_thr.capacity() > LIM_DOUBLES) std::vector<double>().swap(tmp_est_thr);
+        if (tmp_est_sc.capacity() > LIM_DOUBLES) std::vector<double>().swap(tmp_est_sc);
     }
 };
 
@@ -2722,16 +2777,48 @@ static void decode_one_job(RawSpectrumJob& job, const ReadOptions& opts, DecodeW
                 job.mz.data(), job.intensity.data(), job.mz.size(), opts.noise_window_da,
                 ws.prof_sc.base_raw, &ws.prof_sc.bin_scratch
             );
-            centroid_profile_cpp(
-                job.mz.data(), job.intensity.data(), ws.prof_sc.base_raw.data(), ws.prof_sc.base_raw.data(),
-                job.mz.size(), opts.profile_min_points, opts.profile_gap_factor,
-                job.prof_cmz, job.prof_cy, job.prof_cthr, &ws.prof_sc
-            );
-            job.has_prof_cache = true;
-            if (job.drop_raw_profile) {
+            if (job.drop_raw_profile && opts.inline_profile_postfilter) {
+                centroid_profile_cpp(
+                    job.mz.data(), job.intensity.data(), ws.prof_sc.base_raw.data(), ws.prof_sc.base_raw.data(),
+                    job.mz.size(), opts.profile_min_points, opts.profile_gap_factor,
+                    ws.tmp_mz, ws.tmp_y, ws.tmp_thr, &ws.prof_sc
+                );
+                if (opts.inline_pilot_prep) {
+                    prepare_pilot_scan_centroids_cpp(
+                        ws.tmp_mz.data(), ws.tmp_y.data(), ws.tmp_mz.size(),
+                        opts.tuning_mz_breaks, opts.tuning_peak_limit,
+                        opts.tuning_search_da, opts.tuning_search_ppm,
+                        job.pilot_mz, job.pilot_y, job.pilot_flags, job.pilot_counts,
+                        ws.tmp_sel_idx, ws.tmp_cuts, ws.tmp_vbuf
+                    );
+                    job.has_pilot_cache = true;
+                }
+                if (job.rt >= 0.0 && job.rt <= 600000.0) {
+                    filter_profile_centroids_cpp(
+                        ws.tmp_mz.data(), ws.tmp_y.data(), ws.tmp_thr.data(), ws.tmp_mz.size(),
+                        opts.noise_estimator, opts.noise_window_da, opts.noise_fraction,
+                        opts.noise_min_neighbors, opts.min_intensity, opts.noise_sigma,
+                        opts.noise_iterations, opts.noise_clip_sigma, opts.centroid_mz_tolerance_da,
+                        job.preproc_mz, job.preproc_y, job.preproc_thr,
+                        ws.tmp_est_thr, ws.tmp_est_sc, ws.tmp_kmz, ws.tmp_ky, ws.tmp_kthr
+                    );
+                    job.has_preproc_cache = true;
+                }
                 std::vector<double>().swap(job.mz);
                 std::vector<double>().swap(job.intensity);
                 job.raw_dropped = true;
+            } else {
+                centroid_profile_cpp(
+                    job.mz.data(), job.intensity.data(), ws.prof_sc.base_raw.data(), ws.prof_sc.base_raw.data(),
+                    job.mz.size(), opts.profile_min_points, opts.profile_gap_factor,
+                    job.prof_cmz, job.prof_cy, job.prof_cthr, &ws.prof_sc
+                );
+                job.has_prof_cache = true;
+                if (job.drop_raw_profile) {
+                    std::vector<double>().swap(job.mz);
+                    std::vector<double>().swap(job.intensity);
+                    job.raw_dropped = true;
+                }
             }
         }
 
@@ -2867,6 +2954,8 @@ struct EmittedItem {
     bool has_drift = false;
     double drift_s = 0.0;
     bool has_prof_cache = false;
+    bool has_preproc_cache = false;
+    bool has_pilot_cache = false;
     bool raw_dropped = false;
     size_t raw_point_count = 0;
     double raw_obs_lo = std::numeric_limits<double>::quiet_NaN();
@@ -2874,6 +2963,13 @@ struct EmittedItem {
     std::vector<double> prof_cmz;
     std::vector<double> prof_cy;
     std::vector<double> prof_cthr;
+    std::vector<double> preproc_mz;
+    std::vector<double> preproc_y;
+    std::vector<double> preproc_thr;
+    std::vector<double> pilot_mz;
+    std::vector<double> pilot_y;
+    std::vector<double> pilot_flags;
+    std::vector<int64_t> pilot_counts;
     // MS2 fields
     MS2RecordRec ms2_rec;
 };
@@ -3393,6 +3489,8 @@ static std::unique_ptr<DecodedFile> read_file_core(
     out->ms1.data.configure(2, opts.ms1_spill_bytes, opts.temp_dir, "mcx_ms1_");
     out->ms2_peaks.configure(2, opts.ms1_spill_bytes, opts.temp_dir, "mcx_ms2_");
     out->profile_cache.data.configure(3, opts.ms1_spill_bytes, opts.temp_dir, "mcx_prof_");
+    out->preproc_cache.data.configure(3, opts.ms1_spill_bytes, opts.temp_dir, "mcx_pre_");
+    out->pilot_cache.data.configure(3, opts.ms1_spill_bytes, opts.temp_dir, "mcx_plt_");
     XmlStream xs(path);
 
     bool is_mzml = false;
@@ -3417,6 +3515,9 @@ static std::unique_ptr<DecodedFile> read_file_core(
     bool read_error_from_ms2 = false;
     bool all_prof_cached = opts.inline_profile_centroid;
     bool any_prof_scan = false;
+    bool any_preproc_scan = false;
+    bool any_pilot_scan = false;
+    const size_t pilot_n_regions = opts.tuning_mz_breaks.size() + 1;
 
     if (out_acq_complete) *out_acq_complete = true;
 
@@ -3530,7 +3631,42 @@ static std::unique_ptr<DecodedFile> read_file_core(
                 opts.ms1_spill_bytes, opts.temp_dir,
                 it.raw_dropped, it.raw_point_count, it.raw_obs_lo, it.raw_obs_hi
             );
-            if (opts.inline_profile_centroid && all_prof_cached) {
+            if (opts.inline_profile_postfilter) {
+                if (it.has_preproc_cache) {
+                    out->preproc_cache.data.append(
+                        it.preproc_mz.data(), it.preproc_y.data(), it.preproc_thr.data(), it.preproc_mz.size()
+                    );
+                    out->preproc_cache.has_scan.push_back(1);
+                    any_preproc_scan = true;
+                } else {
+                    out->preproc_cache.data.append(nullptr, nullptr, nullptr, 0);
+                    out->preproc_cache.has_scan.push_back(0);
+                }
+                if (opts.inline_pilot_prep) {
+                    if (it.has_pilot_cache) {
+                        out->pilot_cache.data.append(
+                            it.pilot_mz.data(), it.pilot_y.data(), it.pilot_flags.data(), it.pilot_mz.size()
+                        );
+                        out->pilot_cache.sel_counts.insert(
+                            out->pilot_cache.sel_counts.end(), it.pilot_counts.begin(), it.pilot_counts.end()
+                        );
+                        out->pilot_cache.has_scan.push_back(1);
+                        any_pilot_scan = true;
+                    } else {
+                        out->pilot_cache.data.append(nullptr, nullptr, nullptr, 0);
+                        out->pilot_cache.sel_counts.insert(
+                            out->pilot_cache.sel_counts.end(), pilot_n_regions, 0
+                        );
+                        out->pilot_cache.has_scan.push_back(0);
+                    }
+                }
+            }
+            if (it.raw_dropped && !it.has_prof_cache) {
+                if (all_prof_cached) {
+                    all_prof_cached = false;
+                    out->profile_cache.clear();
+                }
+            } else if (opts.inline_profile_centroid && all_prof_cached) {
                 if (!it.centroided) {
                     any_prof_scan = true;
                     if (it.has_prof_cache) {
@@ -3691,6 +3827,8 @@ static std::unique_ptr<DecodedFile> read_file_core(
                     it.has_drift = job.has_drift;
                     it.drift_s = job.drift_s;
                     it.has_prof_cache = job.has_prof_cache;
+                    it.has_preproc_cache = job.has_preproc_cache;
+                    it.has_pilot_cache = job.has_pilot_cache;
                     it.raw_dropped = job.raw_dropped;
                     it.raw_point_count = job.raw_point_count;
                     it.raw_obs_lo = job.raw_obs_lo;
@@ -3698,6 +3836,13 @@ static std::unique_ptr<DecodedFile> read_file_core(
                     it.prof_cmz = std::move(job.prof_cmz);
                     it.prof_cy = std::move(job.prof_cy);
                     it.prof_cthr = std::move(job.prof_cthr);
+                    it.preproc_mz = std::move(job.preproc_mz);
+                    it.preproc_y = std::move(job.preproc_y);
+                    it.preproc_thr = std::move(job.preproc_thr);
+                    it.pilot_mz = std::move(job.pilot_mz);
+                    it.pilot_y = std::move(job.pilot_y);
+                    it.pilot_flags = std::move(job.pilot_flags);
+                    it.pilot_counts = std::move(job.pilot_counts);
 
                     if (is_im) {
                         if (!std::isfinite(it.rt) || it.rt < 0.0)
@@ -4567,6 +4712,37 @@ static std::unique_ptr<DecodedFile> read_file_core(
                     out->profile_cache.valid = true;
                 } else {
                     out->profile_cache.clear();
+                }
+                if (opts.inline_profile_postfilter && any_preproc_scan) {
+                    out->preproc_cache.data.finalize();
+                    out->preproc_cache.noise_estimator = opts.noise_estimator;
+                    out->preproc_cache.noise_window_da = opts.noise_window_da;
+                    out->preproc_cache.noise_fraction = opts.noise_fraction;
+                    out->preproc_cache.noise_min_neighbors = opts.noise_min_neighbors;
+                    out->preproc_cache.min_intensity = opts.min_intensity;
+                    out->preproc_cache.noise_sigma = opts.noise_sigma;
+                    out->preproc_cache.noise_iterations = opts.noise_iterations;
+                    out->preproc_cache.noise_clip_sigma = opts.noise_clip_sigma;
+                    out->preproc_cache.centroid_mz_tolerance_da = opts.centroid_mz_tolerance_da;
+                    out->preproc_cache.profile_min_points = opts.profile_min_points;
+                    out->preproc_cache.profile_gap_factor = opts.profile_gap_factor;
+                    out->preproc_cache.valid = true;
+                } else {
+                    out->preproc_cache.clear();
+                }
+                if (opts.inline_profile_postfilter && opts.inline_pilot_prep && any_pilot_scan) {
+                    out->pilot_cache.data.finalize();
+                    out->pilot_cache.mz_breaks = opts.tuning_mz_breaks;
+                    out->pilot_cache.tuning_peak_limit = opts.tuning_peak_limit;
+                    out->pilot_cache.tuning_search_da = opts.tuning_search_da;
+                    out->pilot_cache.tuning_search_ppm = opts.tuning_search_ppm;
+                    out->pilot_cache.noise_window_da = opts.noise_window_da;
+                    out->pilot_cache.profile_min_points = opts.profile_min_points;
+                    out->pilot_cache.profile_gap_factor = opts.profile_gap_factor;
+                    out->pilot_cache.n_regions = pilot_n_regions;
+                    out->pilot_cache.valid = true;
+                } else {
+                    out->pilot_cache.clear();
                 }
             }
         } catch (const std::exception& e) {

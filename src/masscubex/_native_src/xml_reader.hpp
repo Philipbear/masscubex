@@ -66,6 +66,21 @@ struct ReadOptions {
     // Inline parallel profile centroiding during read_file / read_and_inspect
     bool inline_profile_centroid = false;
     bool drop_raw_profile_if_no_ms2 = true;
+    // Inline noise filtering & pilot selection when raw profile arrays are dropped
+    // (eliminates multi-GB ProfileCentroidCache temp-disk writes/reads on giant MS1-only/DIA profile files)
+    bool inline_profile_postfilter = false;
+    int noise_estimator = 0;       // 0=robust, 1=low_tail, 2=clipped
+    double noise_fraction = 0.10;
+    double noise_sigma = 3.5;
+    double noise_clip_sigma = 2.0;
+    int noise_iterations = 2;
+    int noise_min_neighbors = 5;
+    double min_intensity = 0.0;
+    bool inline_pilot_prep = false;
+    int tuning_peak_limit = 128;
+    double tuning_search_da = 0.025;
+    double tuning_search_ppm = 50.0;
+    std::vector<double> tuning_mz_breaks;
     // Spill binary stores to anonymous unlinked temp files above this byte threshold (0 = always RAM)
     size_t ms1_spill_bytes = 64ULL * 1024ULL * 1024ULL;
     std::string temp_dir;
@@ -262,6 +277,55 @@ struct ProfileCentroidCache {
     }
 };
 
+// Compact post-noise filtered & merged centroids built inline for dropped-raw profile scans.
+struct PreprocScanCache {
+    bool valid = false;
+    int noise_estimator = 0;
+    double noise_window_da = 0.0;
+    double noise_fraction = 0.0;
+    int noise_min_neighbors = 0;
+    double min_intensity = 0.0;
+    double noise_sigma = 0.0;
+    int noise_iterations = 0;
+    double noise_clip_sigma = 0.0;
+    double centroid_mz_tolerance_da = 0.0;
+    int profile_min_points = 0;
+    double profile_gap_factor = 0.0;
+    std::vector<uint8_t> has_scan;
+    SpillableScanStore data{3, "mcx_pre_"};
+
+    void clear() {
+        valid = false;
+        std::vector<uint8_t>().swap(has_scan);
+        data.clear();
+    }
+};
+
+// Compact pilot calibration top-K centroids + competing-peak flags built inline for dropped-raw profile scans.
+struct PilotScanCache {
+    bool valid = false;
+    std::vector<double> mz_breaks;
+    int tuning_peak_limit = 0;
+    double tuning_search_da = 0.0;
+    double tuning_search_ppm = 0.0;
+    double noise_window_da = 0.0;
+    int profile_min_points = 0;
+    double profile_gap_factor = 0.0;
+    size_t n_regions = 0;
+    std::vector<uint8_t> has_scan;
+    std::vector<int64_t> sel_counts;  // flat n_scans * n_regions
+    SpillableScanStore data{3, "mcx_plt_"};
+
+    void clear() {
+        valid = false;
+        n_regions = 0;
+        std::vector<double>().swap(mz_breaks);
+        std::vector<uint8_t>().swap(has_scan);
+        std::vector<int64_t>().swap(sel_counts);
+        data.clear();
+    }
+};
+
 struct DecodedFile {
     bool fallback_python = false;
     size_t spill_bytes = 64ULL * 1024ULL * 1024ULL;
@@ -270,6 +334,8 @@ struct DecodedFile {
     std::vector<MS2RecordRec> ms2;
     SpillableScanStore ms2_peaks{2, "mcx_ms2_"};
     mutable ProfileCentroidCache profile_cache;
+    PreprocScanCache preproc_cache;
+    PilotScanCache pilot_cache;
 
     bool ensure_profile_cache(
         double noise_window_da, int profile_min_points, double profile_gap_factor, int n_threads = 1
@@ -305,6 +371,26 @@ void centroid_profile_cpp(
 void merge_centroids_cpp(
     const double* mz, const double* intensity, const double* threshold, size_t n, double tol,
     std::vector<double>& out_mz, std::vector<double>& out_int, std::vector<double>& out_thr
+);
+
+// Shared pilot selection & post-centroid profile noise filtering (defined in core_ops.cpp)
+void prepare_pilot_scan_centroids_cpp(
+    const double* cur_mz, const double* cur_y, size_t cur_n,
+    const std::vector<double>& mz_breaks, int tuning_peak_limit,
+    double tuning_search_da, double tuning_search_ppm,
+    std::vector<double>& out_sel_mz, std::vector<double>& out_sel_y,
+    std::vector<double>& out_sel_flags, std::vector<int64_t>& out_sel_counts,
+    std::vector<size_t>& sel_idx_scratch, std::vector<size_t>& cuts_scratch,
+    std::vector<double>& vbuf_scratch
+);
+void filter_profile_centroids_cpp(
+    const double* p_cmz, const double* p_cy, const double* p_cthr, size_t p_cn,
+    int noise_estimator, double noise_window_da, double noise_fraction,
+    int noise_min_neighbors, double min_intensity, double noise_sigma,
+    int noise_iterations, double noise_clip_sigma, double centroid_mz_tolerance_da,
+    std::vector<double>& out_mmz, std::vector<double>& out_my, std::vector<double>& out_mthr,
+    std::vector<double>& thr_scratch, std::vector<double>& est_scratch,
+    std::vector<double>& kmz_scratch, std::vector<double>& ky_scratch, std::vector<double>& kthr_scratch
 );
 
 }  // namespace mcx

@@ -262,6 +262,16 @@ def _filter_eic_bleed(features, spectra, config, configs, discarded_spans, stats
     return [f for i, f in enumerate(features) if i not in drop]
 
 
+def _spill_temp_dir(output_dir: Path) -> Path:
+    explicit = os.environ.get("MASSCUBEX_TMPDIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    tmpdir = os.environ.get("TMPDIR", "").strip()
+    if tmpdir and Path(tmpdir).is_dir():
+        return Path(tmpdir)
+    return output_dir
+
+
 def _nearest_acquisition(times, target):
     """Locate an original acquisition after the minutes/seconds roundtrip."""
     after = min(bisect_left(times, target), len(times) - 1)
@@ -410,9 +420,10 @@ def process_file(
         )
         fused_read_error = None
         fused_read_seconds = 0.0
+        spill_dir = _spill_temp_dir(output.parent)
         fused = (
             read_and_inspect_native(
-                source, resolve_ms2_filter(source, config), temp_dir=output.parent
+                source, resolve_ms2_filter(source, config), temp_dir=spill_dir
             )
             if can_fuse
             else None
@@ -492,7 +503,7 @@ def process_file(
                 temp_table,
                 output_format,
                 runtime_config,
-                temp_dir=output.parent,
+                temp_dir=spill_dir,
             )
         else:
             native_result = None

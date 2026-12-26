@@ -148,15 +148,17 @@ server, GCC 14.3, Python 3.12):
   throughput vs single-worker boosted upstream) and **10.36 s** with full
   defaults (`0.162 s/file`, `165 MB/s`).
 - **Large multi-gigabyte files & bounded streaming RSS**: 11.3 GB / 1.26B-point
-  profile mzML (**~351 MB** peak RSS), 13.1 GB / 1.42B-point profile mzML
-  (**~377 MB** peak RSS), and 4.26 GB / 1.27M-spectrum (788k MS2) IM+PASEF mzML
-  (**~821 MB** peak RSS) — streaming with sliding-prefix `munmap`, bounded
-  `pread()` spill stores (`--scan-cache-mb`), and in-place EIC indexing
-  (`11.0×–16.7×` faster than v0.18.0).
+  profile mzML (**~332 MB** peak RSS, **0 MB** temp spill), 13.1 GB / 1.42B-point
+  profile mzML (**~447 MB** peak RSS, **0 MB** temp spill), and 4.25 GB /
+  1.27M-spectrum (786k MS2) IM+PASEF mzML (**~845 MB** peak RSS) — streaming with
+  sliding-prefix `munmap`, inline profile post-filtering, bounded `pread()` spill
+  stores (`--scan-cache-mb`, respecting `MASSCUBEX_TMPDIR`/`TMPDIR`), and in-place
+  EIC indexing.
 
 Set `MASSCUBEX_DECODE_THREADS=N` to tune single-file parallelism (default up to
-8; automatically pinned to 1 per worker in multi-worker batches) or
-`MASSCUBEX_PURE_PYTHON=1` to force the pure-Python/Numba reference path.
+8; automatically pinned to 1 per worker in multi-worker batches), `MASSCUBEX_TMPDIR`
+to override the spill directory, or `MASSCUBEX_PURE_PYTHON=1` to force the
+pure-Python/Numba reference path.
 
 ## Methods and license
 

@@ -317,6 +317,30 @@ static mcx::ReadOptions parse_read_options(PyObject* opts_dict) {
     opts.retain_ms2_peaks = dict_get_bool(opts_dict, "retain_ms2_peaks", true);
     opts.inline_profile_centroid = dict_get_bool(opts_dict, "inline_profile_centroid", false);
     opts.drop_raw_profile_if_no_ms2 = dict_get_bool(opts_dict, "drop_raw_profile_if_no_ms2", true);
+    opts.inline_profile_postfilter = dict_get_bool(opts_dict, "inline_profile_postfilter", false);
+    opts.noise_estimator = dict_get_int(opts_dict, "noise_estimator", 0);
+    opts.noise_fraction = dict_get_double(opts_dict, "noise_fraction", 0.10);
+    opts.noise_sigma = dict_get_double(opts_dict, "noise_sigma", 3.5);
+    opts.noise_clip_sigma = dict_get_double(opts_dict, "noise_clip_sigma", 2.0);
+    opts.noise_iterations = dict_get_int(opts_dict, "noise_iterations", 2);
+    opts.noise_min_neighbors = dict_get_int(opts_dict, "noise_min_neighbors", 5);
+    opts.min_intensity = dict_get_double(opts_dict, "min_intensity", 0.0);
+    opts.inline_pilot_prep = dict_get_bool(opts_dict, "inline_pilot_prep", false);
+    opts.tuning_peak_limit = dict_get_int(opts_dict, "tuning_peak_limit", 128);
+    opts.tuning_search_da = dict_get_double(opts_dict, "tuning_search_da", 0.025);
+    opts.tuning_search_ppm = dict_get_double(opts_dict, "tuning_search_ppm", 50.0);
+    PyObject* brks = PyDict_GetItemString(opts_dict, "tuning_mz_breaks");
+    if (brks && PySequence_Check(brks)) {
+        Py_ssize_t nb = PySequence_Size(brks);
+        opts.tuning_mz_breaks.reserve(static_cast<size_t>(nb));
+        for (Py_ssize_t i = 0; i < nb; ++i) {
+            PyObject* it = PySequence_GetItem(brks, i);
+            if (it) {
+                opts.tuning_mz_breaks.push_back(PyFloat_AsDouble(it));
+                Py_DECREF(it);
+            }
+        }
+    }
     opts.ms1_spill_bytes = dict_get_size(opts_dict, "ms1_spill_bytes", 64ULL << 20);
     opts.temp_dir = dict_get_str(opts_dict, "temp_dir", "");
     return opts;
@@ -493,7 +517,10 @@ static PyObject* py_file_cache_info(PyObject*, PyObject* args) {
     PyDict_SetItemString(d, "ms1_scans", n1);
     PyDict_SetItemString(d, "ms2_scans", n2);
     PyDict_SetItemString(d, "ms1_points", pts);
-    PyDict_SetItemString(d, "spilled", df->ms1.spilled() ? Py_True : Py_False);
+    bool any_spilled = df->ms1.spilled() || df->profile_cache.data.spilled ||
+                       df->preproc_cache.data.spilled || df->pilot_cache.data.spilled ||
+                       df->ms2_peaks.spilled;
+    PyDict_SetItemString(d, "spilled", any_spilled ? Py_True : Py_False);
     Py_DECREF(n1); Py_DECREF(n2); Py_DECREF(pts);
     return d;
 }
@@ -536,6 +563,7 @@ static PyObject* py_run_pilot_calibration(PyObject*, PyObject* args) {
     }
 
     int n_threads = dict_get_int(cfg_dict, "n_threads", 1);
+    bool skip_ms2_tuples = dict_get_bool(cfg_dict, "skip_ms2_tuples", false);
     std::vector<mcx::PilotPolResult> results;
     struct Ms2CalibItem { int8_t pol; double pmz; double rt; };
     std::vector<Ms2CalibItem> ms2_calib;
@@ -544,33 +572,35 @@ static PyObject* py_run_pilot_calibration(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     try {
         results = mcx::run_pilot_calibration_cpp(*df, cfg, n_threads);
-        // Collect lightweight MS2 anchors for _precursor_errors (with precursor_ref polarity inference)
-        const auto& ms1 = df->ms1;
-        for (const auto& rec : df->ms2) {
-            if (rec.precursor_count != 1 || !std::isfinite(rec.precursor_mz) ||
-                !std::isfinite(rec.rt) || rec.precursor_mz_source != 1) {
-                continue;
-            }
-            int8_t pol = rec.polarity;
-            if (pol == mcx::POL_UNKNOWN && !rec.precursor_ref.empty()) {
-                int32_t cands[3] = {rec.prev_ms1_pos, rec.prev_ms1_neg, rec.prev_ms1_unk};
-                int32_t m_idx = -1;
-                int m_cnt = 0;
-                for (int k = 0; k < 3; ++k) {
-                    if (cands[k] < 0) continue;
-                    bool hit = (ms1.native_ids[cands[k]] == rec.precursor_ref);
-                    if (!hit) {
-                        for (const auto& s : ms1.collapsed_native_ids[cands[k]]) {
-                            if (s == rec.precursor_ref) { hit = true; break; }
+        if (!skip_ms2_tuples) {
+            // Collect lightweight MS2 anchors for _precursor_errors (with precursor_ref polarity inference)
+            const auto& ms1 = df->ms1;
+            for (const auto& rec : df->ms2) {
+                if (rec.precursor_count != 1 || !std::isfinite(rec.precursor_mz) ||
+                    !std::isfinite(rec.rt) || rec.precursor_mz_source != 1) {
+                    continue;
+                }
+                int8_t pol = rec.polarity;
+                if (pol == mcx::POL_UNKNOWN && !rec.precursor_ref.empty()) {
+                    int32_t cands[3] = {rec.prev_ms1_pos, rec.prev_ms1_neg, rec.prev_ms1_unk};
+                    int32_t m_idx = -1;
+                    int m_cnt = 0;
+                    for (int k = 0; k < 3; ++k) {
+                        if (cands[k] < 0) continue;
+                        bool hit = (ms1.native_ids[cands[k]] == rec.precursor_ref);
+                        if (!hit) {
+                            for (const auto& s : ms1.collapsed_native_ids[cands[k]]) {
+                                if (s == rec.precursor_ref) { hit = true; break; }
+                            }
                         }
+                        if (hit) { m_idx = cands[k]; ++m_cnt; }
                     }
-                    if (hit) { m_idx = cands[k]; ++m_cnt; }
+                    if (m_cnt == 1 && ms1.polarities[m_idx] != mcx::POL_UNKNOWN) {
+                        pol = ms1.polarities[m_idx];
+                    }
                 }
-                if (m_cnt == 1 && ms1.polarities[m_idx] != mcx::POL_UNKNOWN) {
-                    pol = ms1.polarities[m_idx];
-                }
+                ms2_calib.push_back({pol, rec.precursor_mz, rec.rt});
             }
-            ms2_calib.push_back({pol, rec.precursor_mz, rec.rt});
         }
     } catch (const std::exception& e) {
         err = e.what();
@@ -665,6 +695,132 @@ static PyObject* py_run_pilot_calibration(PyObject*, PyObject* args) {
 }
 
 // ============================================================================
+// 3b. match_calib_precursors(cap, polarity, peak_mzs, peak_starts, peak_ends, da, ppm)
+//     O(N_ms2 log P) exact precursor-error matching without Python per-scan allocations!
+// ============================================================================
+
+static PyObject* py_match_calib_precursors(PyObject*, PyObject* args) {
+    PyObject* cap = nullptr;
+    const char* pol_c = nullptr;
+    Py_ssize_t pol_len = 0;
+    PyObject* mzs_obj = nullptr;
+    PyObject* starts_obj = nullptr;
+    PyObject* ends_obj = nullptr;
+    double search_da = 0.0;
+    double search_ppm = 0.0;
+    if (!PyArg_ParseTuple(args, "Os#OOOdd", &cap, &pol_c, &pol_len,
+                          &mzs_obj, &starts_obj, &ends_obj, &search_da, &search_ppm)) {
+        return nullptr;
+    }
+    auto* df = get_decoded_file(cap);
+    if (!df) return nullptr;
+    int8_t target_pol = mcx::polarity_from_str(pol_c, static_cast<size_t>(pol_len));
+
+    PyObject* mzs_arr = PyArray_FROM_OTF(mzs_obj, NPY_FLOAT64, NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_ALIGNED);
+    PyObject* starts_arr = PyArray_FROM_OTF(starts_obj, NPY_FLOAT64, NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_ALIGNED);
+    PyObject* ends_arr = PyArray_FROM_OTF(ends_obj, NPY_FLOAT64, NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_ALIGNED);
+    if (!mzs_arr || !starts_arr || !ends_arr) {
+        Py_XDECREF(mzs_arr);
+        Py_XDECREF(starts_arr);
+        Py_XDECREF(ends_arr);
+        return nullptr;
+    }
+    size_t np = static_cast<size_t>(PyArray_SIZE(reinterpret_cast<PyArrayObject*>(mzs_arr)));
+    if (static_cast<size_t>(PyArray_SIZE(reinterpret_cast<PyArrayObject*>(starts_arr))) != np ||
+        static_cast<size_t>(PyArray_SIZE(reinterpret_cast<PyArrayObject*>(ends_arr))) != np) {
+        Py_DECREF(mzs_arr);
+        Py_DECREF(starts_arr);
+        Py_DECREF(ends_arr);
+        PyErr_SetString(PyExc_ValueError, "Peak array length mismatch in match_calib_precursors");
+        return nullptr;
+    }
+
+    const double* pmzs = static_cast<const double*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(mzs_arr)));
+    const double* pstarts = static_cast<const double*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(starts_arr)));
+    const double* pends = static_cast<const double*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(ends_arr)));
+
+    std::vector<std::vector<double>> residuals(np);
+    Py_BEGIN_ALLOW_THREADS
+    if (np > 0 && !df->ms2.empty()) {
+        std::vector<size_t> order(np);
+        for (size_t i = 0; i < np; ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return pmzs[a] < pmzs[b];
+        });
+        std::vector<double> sorted_mz(np);
+        for (size_t i = 0; i < np; ++i) sorted_mz[i] = pmzs[order[i]];
+
+        const auto& ms1 = df->ms1;
+        for (const auto& rec : df->ms2) {
+            if (rec.precursor_count != 1 || !std::isfinite(rec.precursor_mz) ||
+                !std::isfinite(rec.rt) || rec.precursor_mz_source != 1) {
+                continue;
+            }
+            int8_t pol = rec.polarity;
+            if (pol == mcx::POL_UNKNOWN && !rec.precursor_ref.empty()) {
+                int32_t cands[3] = {rec.prev_ms1_pos, rec.prev_ms1_neg, rec.prev_ms1_unk};
+                int32_t m_idx = -1;
+                int m_cnt = 0;
+                for (int k = 0; k < 3; ++k) {
+                    if (cands[k] < 0) continue;
+                    bool hit = (ms1.native_ids[cands[k]] == rec.precursor_ref);
+                    if (!hit) {
+                        for (const auto& s : ms1.collapsed_native_ids[cands[k]]) {
+                            if (s == rec.precursor_ref) { hit = true; break; }
+                        }
+                    }
+                    if (hit) { m_idx = cands[k]; ++m_cnt; }
+                }
+                if (m_cnt == 1 && ms1.polarities[m_idx] != mcx::POL_UNKNOWN) {
+                    pol = ms1.polarities[m_idx];
+                }
+            }
+            if (pol != target_pol) continue;
+            double pmz = rec.precursor_mz;
+            double rt = rec.rt;
+            double tol = std::max(search_da, pmz * search_ppm * 1e-6);
+            double pad = tol * (1.0 + 1e-12) + 1e-12;
+            size_t lo = static_cast<size_t>(
+                std::lower_bound(sorted_mz.begin(), sorted_mz.end(), pmz - pad) - sorted_mz.begin()
+            );
+            size_t hi = static_cast<size_t>(
+                std::upper_bound(sorted_mz.begin() + static_cast<ptrdiff_t>(lo), sorted_mz.end(), pmz + pad) -
+                sorted_mz.begin()
+            );
+            int hits = 0;
+            size_t hit_idx = 0;
+            for (size_t j = lo; j < hi; ++j) {
+                size_t idx = order[j];
+                if (pstarts[idx] <= rt && rt <= pends[idx] && std::abs(pmzs[idx] - pmz) <= tol) {
+                    hit_idx = idx;
+                    if (++hits > 1) break;
+                }
+            }
+            if (hits == 1) {
+                residuals[hit_idx].push_back(std::abs(pmz - pmzs[hit_idx]));
+            }
+        }
+    }
+    Py_END_ALLOW_THREADS
+
+    Py_DECREF(mzs_arr);
+    Py_DECREF(starts_arr);
+    Py_DECREF(ends_arr);
+
+    PyObject* out_list = PyList_New(static_cast<Py_ssize_t>(np));
+    for (size_t i = 0; i < np; ++i) {
+        npy_intp len = static_cast<npy_intp>(residuals[i].size());
+        PyObject* arr = PyArray_SimpleNew(1, &len, NPY_FLOAT64);
+        if (len > 0) {
+            std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject*>(arr)),
+                        residuals[i].data(), static_cast<size_t>(len) * sizeof(double));
+        }
+        PyList_SET_ITEM(out_list, static_cast<Py_ssize_t>(i), arr);
+    }
+    return out_list;
+}
+
+// ============================================================================
 // 4. extract_and_process(cap, cfg_by_pol, default_cfg, run_opts) -> (cols, stats)
 // ============================================================================
 
@@ -734,6 +890,9 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
 
     Py_BEGIN_ALLOW_THREADS
     try {
+        if (consume_decoded) {
+            df->pilot_cache.clear();
+        }
         auto t0 = std::chrono::steady_clock::now();
         state = mcx::extract_features_cpp(
             *df, cfg_by_pol, default_cfg,
@@ -744,6 +903,9 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
         );
         auto t1 = std::chrono::steady_clock::now();
         t_extract = std::chrono::duration<double>(t1 - t0).count();
+        if (consume_decoded) {
+            df->preproc_cache.clear();
+        }
 
         std::vector<mcx::MS2RecordRec> ms2_records;
         mcx::run_ms2_and_grouping_cpp(
@@ -1160,10 +1322,11 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
         PyObject* k_feat_id = PyUnicode_InternFromString("feature_id");
         PyObject* k_ms2_lidx = PyUnicode_InternFromString("ms2_list_index");
 
-        // unassigned_ms2 list
-        PyObject* ulst = PyList_New(static_cast<Py_ssize_t>(pp_stats.unassigned_ms2.size()));
-        for (size_t i = 0; i < pp_stats.unassigned_ms2.size(); ++i) {
-            const auto& u = pp_stats.unassigned_ms2[i];
+        // unassigned_ms2 list (pop from deque incrementally so C++ memory releases as Python dicts allocate)
+        Py_ssize_t n_un = static_cast<Py_ssize_t>(pp_stats.unassigned_ms2.size());
+        PyObject* ulst = PyList_New(n_un);
+        for (Py_ssize_t i = 0; i < n_un; ++i) {
+            const auto& u = pp_stats.unassigned_ms2.front();
             PyObject* ud = PyDict_New();
             auto ui = [&](PyObject* k, int64_t v) { PyObject* o = PyLong_FromLongLong(v); PyDict_SetItem(ud, k, o); Py_DECREF(o); };
             auto us_intern = [&](PyObject* k, const std::string& v) { PyObject* o = intern_str(v); PyDict_SetItem(ud, k, o); Py_DECREF(o); };
@@ -1185,9 +1348,10 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
             else PyDict_SetItem(ud, k_iso_w, Py_None);
             us_intern(k_reason, u.reason);
             us_intern(k_pol_src, pol_source_cstr(u.polarity_source));
-            PyList_SET_ITEM(ulst, static_cast<Py_ssize_t>(i), ud);
+            PyList_SET_ITEM(ulst, i, ud);
+            pp_stats.unassigned_ms2.pop_front();
         }
-        std::vector<mcx::UnassignedMS2Rec>().swap(pp_stats.unassigned_ms2);
+        std::deque<mcx::UnassignedMS2Rec>().swap(pp_stats.unassigned_ms2);
         PyDict_SetItemString(stats, "unassigned_ms2", ulst); Py_DECREF(ulst);
 
         // ms2_polarity_inferences
@@ -1276,6 +1440,7 @@ static PyMethodDef NativeMethods[] = {
     {"release_file", py_release_file, METH_VARARGS, "Release DecodedFile backing memory/mmap immediately."},
     {"file_cache_info", py_file_cache_info, METH_VARARGS, "Return decoded scan counts and spill status."},
     {"run_pilot_calibration", py_run_pilot_calibration, METH_VARARGS, "Run C++ pilot calibration over DecodedFile."},
+    {"match_calib_precursors", py_match_calib_precursors, METH_VARARGS, "Match MS2 calibration precursors against representative peaks in C++."},
     {"extract_and_process", py_extract_and_process, METH_VARARGS, "Run C++ feature extraction, EIC bleed filter, MS2 association/gapfill, and DAG/adduct/ISF grouping."},
     {nullptr, nullptr, 0, nullptr},
 };

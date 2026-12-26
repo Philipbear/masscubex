@@ -2578,6 +2578,8 @@ void run_ms2_and_grouping_cpp(
     if (consume_decoded) {
         file.ms1.release_data();
         file.profile_cache.clear();
+        file.preproc_cache.clear();
+        file.pilot_cache.clear();
         trim_malloc_heap();
     }
 

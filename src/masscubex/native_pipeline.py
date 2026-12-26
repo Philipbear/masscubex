@@ -119,10 +119,16 @@ def _build_read_opts(runtime_config, *, temp_dir):
         if runtime_config.scan_cache_mb <= 0
         else max(1, int(runtime_config.scan_cache_mb * 1024 * 1024))
     )
+    est_map = {"robust": 0, "low_tail": 1, "clipped": 2}
     inline_prof = (
         runtime_config.profile_mode == "centroid"
         and runtime_config.noise_mode != "none"
         and float(runtime_config.min_intensity) == 0.0
+    )
+    inline_postfilter = (
+        inline_prof
+        and runtime_config.noise_estimator in est_map
+        and runtime_config.noise_layout == "bins"
     )
     return {
         "assume_centroid": bool(runtime_config.assume_centroid),
@@ -148,6 +154,19 @@ def _build_read_opts(runtime_config, *, temp_dir):
         ),
         "inline_profile_centroid": bool(inline_prof),
         "drop_raw_profile_if_no_ms2": True,
+        "inline_profile_postfilter": bool(inline_postfilter),
+        "noise_estimator": int(est_map.get(runtime_config.noise_estimator, 0)),
+        "noise_fraction": float(runtime_config.noise_fraction),
+        "noise_sigma": float(runtime_config.noise_sigma),
+        "noise_clip_sigma": float(runtime_config.noise_clip_sigma),
+        "noise_iterations": int(runtime_config.noise_iterations),
+        "noise_min_neighbors": int(runtime_config.noise_min_neighbors),
+        "min_intensity": float(runtime_config.min_intensity),
+        "inline_pilot_prep": bool(inline_postfilter and runtime_config.auto_tune),
+        "tuning_peak_limit": int(runtime_config.tuning_peak_limit),
+        "tuning_search_da": float(runtime_config.tuning_search_da),
+        "tuning_search_ppm": float(runtime_config.tuning_search_ppm),
+        "tuning_mz_breaks": list(runtime_config.tuning_mz_breaks),
         "ms1_spill_bytes": spill_bytes,
         "temp_dir": str(temp_dir),
     }
@@ -259,6 +278,34 @@ class _CalibMS2:
     precursor_mz_source: str = "selected_ion"
 
 
+class _NativeCalibMS2:
+    """Zero-allocation adapter delegating _precursor_errors matching to C++."""
+
+    __slots__ = ("_ext", "_cap")
+
+    def __init__(self, ext, decoded_cap):
+        self._ext = ext
+        self._cap = decoded_cap
+
+    def _match_precursor_residuals(self, peaks, config, polarity):
+        import numpy as np
+
+        if not peaks:
+            return []
+        mzs = np.fromiter((p.mz for p in peaks), dtype=np.float64, count=len(peaks))
+        starts = np.fromiter((p.start for p in peaks), dtype=np.float64, count=len(peaks))
+        ends = np.fromiter((p.end for p in peaks), dtype=np.float64, count=len(peaks))
+        return self._ext.match_calib_precursors(
+            self._cap,
+            str(polarity),
+            mzs,
+            starts,
+            ends,
+            float(config.tuning_search_da),
+            float(config.tuning_search_ppm),
+        )
+
+
 def _reservoir_intervals(all_intervals, polarity: str):
     """Apply exact tuning.py reservoir sampling when MS1 scan count > 4096."""
     import numpy as np
@@ -282,6 +329,8 @@ def calibrate_native(decoded_cap, config) -> TuningResult:
         return TuningResult({}, {"enabled": False, "policy_version": POLICY_VERSION})
     started = time.perf_counter()
     breaks = list(config.tuning_mz_breaks)
+    ext = _get_native()
+    use_native_precursor_match = callable(getattr(ext, "match_calib_precursors", None))
     pilot_cfg = {
         "tuning_max_peaks": int(config.tuning_max_peaks),
         "tuning_min_gaussian_similarity": float(config.tuning_min_gaussian_similarity),
@@ -298,9 +347,14 @@ def calibrate_native(decoded_cap, config) -> TuningResult:
         "max_gap_seconds": float(config.max_gap_seconds),
         "mz_breaks": breaks,
         "n_threads": _decode_threads(),
+        "skip_ms2_tuples": use_native_precursor_match,
     }
-    pol_results, ms2_tuples = _get_native().run_pilot_calibration(decoded_cap, pilot_cfg)
-    ms2_objs = [_CalibMS2(pol, pmz, rt) for pol, pmz, rt in ms2_tuples]
+    pol_results, ms2_tuples = ext.run_pilot_calibration(decoded_cap, pilot_cfg)
+    ms2_objs = (
+        _NativeCalibMS2(ext, decoded_cap)
+        if use_native_precursor_match
+        else [_CalibMS2(pol, pmz, rt) for pol, pmz, rt in ms2_tuples]
+    )
     sampling_edges = [0.0, *breaks, None]
     region_count = len(breaks) + 1
 

@@ -901,3 +901,114 @@ def test_native_american_flag_sort_postfilter_and_sliding_mmap_unmap(tmp_path, m
     assert any(abs(r["mz"] - 312.15) < 0.01 for r in rows)
     assert any(abs(r["mz"] - 313.1534) < 0.01 for r in rows)
     assert len(rows) < 20
+
+
+@pytest.mark.skipif(not native_available(), reason="Native C++17 extension not built")
+def test_native_inline_profile_postfilter_pilot_and_spill_telemetry(tmp_path, monkeypatch):
+    """Verify inline MS1-only profile postfilter + pilot prep parity across estimators & spill budgets."""
+    monkeypatch.setenv("MASSCUBEX_DECODE_THREADS", "4")
+    rng = np.random.default_rng(1908)
+    # 30 MS1-only profile scans with 24 well-separated Gaussian chromatographic peaks so auto_tune calibrates!
+    peak_specs = [
+        (150.0 + k * 22.5, 16.0 + (k % 5) * 6.0, 4000.0 + k * 250.0)
+        for k in range(24)
+    ]
+    spectra = []
+    for s in range(30):
+        rt = float(s * 2.0)
+        m_parts, y_parts = [], []
+        for pmz, prt, ph in peak_specs:
+            amp = ph * np.exp(-0.5 * ((rt - prt) / 3.5) ** 2)
+            # Small deterministic m/z jitter so pilot mass repeatability is realistic
+            g, v = _make_profile_peak(pmz + rng.normal(0.0, 0.00015), max(15.0, amp))
+            m_parts.append(g)
+            y_parts.append(v)
+        mz = np.concatenate(m_parts)
+        y = np.concatenate(y_parts)
+        ord_ = np.argsort(mz)
+        spectra.append(mzml_spectrum(s + 1, rt, mz[ord_], y[ord_], mode="profile"))
+
+    fc_ms1_only = (
+        '<fileDescription><fileContent>'
+        '<cvParam cvRef="MS" accession="MS:1000579" name="MS1 spectrum" value=""/>'
+        '<cvParam cvRef="MS" accession="MS:1000128" name="profile spectrum" value=""/>'
+        '</fileContent></fileDescription>'
+    )
+    src = tmp_path / "ms1_only_prof_tuned.mzML"
+    src.write_text(
+        '<mzML xmlns="http://psi.hupo.org/ms/mzml">'
+        + fc_ms1_only
+        + "<run><spectrumList>"
+        + "".join(spectra)
+        + "</spectrumList></run></mzML>"
+    )
+
+    for est in ("robust", "low_tail", "clipped"):
+        cfg = Config(auto_tune=True, noise_estimator=est, scan_cache_mb=64.0)
+        rows, meta = _run_parity(src, tmp_path / f"est_{est}", cfg, monkeypatch=monkeypatch)
+        assert len(rows) >= 20
+        assert meta["parameter_tuning"]["polarities"]["positive"]["status"] == "tuned"
+        assert meta["scan_cache"]["spilled_mmap"] is False
+
+    # Forced spill on preproc_cache + pilot_cache must accurately report spilled_mmap=True and match Python
+    cfg_spill = Config(auto_tune=True, scan_cache_mb=0.0)
+    rows_s, meta_s = _run_parity(src, tmp_path / "spill0", cfg_spill, monkeypatch=monkeypatch)
+    assert len(rows_s) >= 20
+    assert meta_s["scan_cache"]["spilled_mmap"] is True
+
+
+@pytest.mark.skipif(not native_available(), reason="Native C++17 extension not built")
+def test_native_calib_precursor_matching_and_unwritable_tmpdir(tmp_path, monkeypatch):
+    """Verify C++ O(N log P) match_calib_precursors parity (incl. precursor_ref polarity) and spill error handling."""
+    monkeypatch.setenv("MASSCUBEX_DECODE_THREADS", "4")
+    rng = np.random.default_rng(1909)
+    peak_specs = [
+        (160.0 + k * 21.0, 14.0 + (k % 5) * 6.0, 6000.0 + k * 200.0)
+        for k in range(25)
+    ]
+    spectra = []
+    sid = 1
+    for s in range(32):
+        rt = float(s * 2.0)
+        mzs, ys = [], []
+        for pmz, prt, ph in peak_specs:
+            amp = ph * np.exp(-0.5 * ((rt - prt) / 3.5) ** 2)
+            if amp > 20.0:
+                mzs.append(pmz + rng.normal(0.0, 0.00012))
+                ys.append(amp)
+        if not mzs:
+            mzs, ys = [120.0], [50.0]
+        ord_ = np.argsort(mzs)
+        ms1_id = sid
+        spectra.append(mzml_spectrum(ms1_id, rt, np.array(mzs)[ord_], np.array(ys)[ord_]))
+        sid += 1
+        for k, (pmz, prt, _) in enumerate(peak_specs):
+            if abs(rt - prt) <= 2.5:
+                prec = precursor_mzml(pmz + 0.0004, width=1.0).replace(
+                    "<precursor>", f'<precursor spectrumRef="scan={ms1_id}">'
+                )
+                sp2 = mzml_spectrum(
+                    sid, rt + 0.1, [80.0, 110.0], [1000.0, 600.0], level=2, precursor=prec
+                )
+                # Strip MS2 polarity on every third scan so precursor_ref polarity inference is exercised
+                if k % 3 == 0:
+                    sp2 = sp2.replace('<cvParam accession="MS:1000130" value=""/>', "")
+                spectra.append(sp2)
+                sid += 1
+
+    src = write_mzml(tmp_path / "calib_ms2.mzML", spectra)
+    cfg = Config(auto_tune=True, group_ions=True, associate_ms2=True)
+    rows, meta = _run_parity(src, tmp_path / "calib", cfg, monkeypatch=monkeypatch)
+    assert len(rows) >= 22
+    pol_info = meta["parameter_tuning"]["polarities"]["positive"]
+    assert pol_info["status"] == "tuned"
+    assert pol_info["ms2_status"] == "tuned"
+
+    # Unwritable MASSCUBEX_TMPDIR during forced spill must raise cleanly and leave no lock/partial files
+    monkeypatch.setenv("MASSCUBEX_TMPDIR", str(tmp_path / "no_such_spill_dir_xyz"))
+    bad_out = tmp_path / "bad_spill.parquet"
+    with pytest.raises(ValueError, match="temporary backing file"):
+        process_file(src, bad_out, config=Config(auto_tune=False, scan_cache_mb=0.0))
+    assert not bad_out.exists()
+    assert not Path(str(bad_out) + ".lock").exists()
+    assert not list(tmp_path.glob("*.partial"))

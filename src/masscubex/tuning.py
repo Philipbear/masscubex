@@ -164,6 +164,10 @@ def _mass_estimate(errors, config, minimum=(0.0005, 5.0)):
 
 def _precursor_errors(peaks, scans, config, polarity):
     """Match against the union of selected peaks, so regional edges hide no competitor."""
+    matcher = getattr(scans, "_match_precursor_residuals", None)
+    if matcher is not None:
+        residuals = matcher(peaks, config, polarity)
+        return {p: float(np.quantile(v, 0.95)) for p, v in zip(peaks, residuals) if len(v)}
     residuals = [[] for _ in peaks]
     for scan in scans:
         if (

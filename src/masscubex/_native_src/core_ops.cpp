@@ -293,6 +293,114 @@ double regional_threshold_query_cpp(
 }
 
 // ============================================================================
+// Shared pilot selection & post-centroid profile noise filtering
+// ============================================================================
+
+void prepare_pilot_scan_centroids_cpp(
+    const double* cur_mz, const double* cur_y, size_t cur_n,
+    const std::vector<double>& mz_breaks, int tuning_peak_limit,
+    double tuning_search_da, double tuning_search_ppm,
+    std::vector<double>& out_sel_mz, std::vector<double>& out_sel_y,
+    std::vector<double>& out_sel_flags, std::vector<int64_t>& out_sel_counts,
+    std::vector<size_t>& sel_idx, std::vector<size_t>& cuts,
+    std::vector<double>& vbuf
+) {
+    size_t n_regions = mz_breaks.size() + 1;
+    sel_idx.clear();
+    cuts.resize(n_regions + 1);
+    cuts[0] = 0;
+    for (size_t r = 0; r < mz_breaks.size(); ++r) {
+        cuts[r + 1] = static_cast<size_t>(std::lower_bound(cur_mz, cur_mz + cur_n, mz_breaks[r]) - cur_mz);
+    }
+    cuts[n_regions] = cur_n;
+    out_sel_counts.assign(n_regions, 0);
+    for (size_t r = 0; r < n_regions; ++r) {
+        size_t a = cuts[r], b = cuts[r + 1];
+        size_t len = b - a;
+        if (static_cast<int>(len) <= tuning_peak_limit) {
+            for (size_t i = a; i < b; ++i) sel_idx.push_back(i);
+            out_sel_counts[r] = static_cast<int64_t>(len);
+        } else {
+            vbuf.assign(cur_y + a, cur_y + b);
+            size_t kth = len - static_cast<size_t>(tuning_peak_limit);
+            std::nth_element(vbuf.begin(), vbuf.begin() + kth, vbuf.end());
+            double cutoff = vbuf[kth];
+            size_t higher_cnt = 0;
+            for (size_t i = a; i < b; ++i) if (cur_y[i] > cutoff) ++higher_cnt;
+            size_t tied_rem = static_cast<size_t>(tuning_peak_limit) - higher_cnt;
+            for (size_t i = a; i < b; ++i) {
+                if (cur_y[i] > cutoff) {
+                    sel_idx.push_back(i);
+                } else if (cur_y[i] == cutoff && tied_rem > 0) {
+                    sel_idx.push_back(i);
+                    --tied_rem;
+                }
+            }
+            out_sel_counts[r] = tuning_peak_limit;
+        }
+    }
+    size_t ns = sel_idx.size();
+    out_sel_mz.resize(ns);
+    out_sel_y.resize(ns);
+    out_sel_flags.assign(ns, 0.0);
+    for (size_t k = 0; k < ns; ++k) {
+        size_t i = sel_idx[k];
+        double m = cur_mz[i], yi = cur_y[i];
+        out_sel_mz[k] = m;
+        out_sel_y[k] = yi;
+        double tol = std::max(tuning_search_da, m * tuning_search_ppm * 1e-6);
+        size_t lo = static_cast<size_t>(std::lower_bound(cur_mz, cur_mz + cur_n, m - tol) - cur_mz);
+        size_t hi = static_cast<size_t>(std::upper_bound(cur_mz, cur_mz + cur_n, m + tol) - cur_mz);
+        double thresh = yi * 0.2;
+        for (size_t j = lo; j < hi; ++j) {
+            if (j != i && cur_y[j] >= thresh) {
+                out_sel_flags[k] = 1.0;
+                break;
+            }
+        }
+    }
+}
+
+void filter_profile_centroids_cpp(
+    const double* p_cmz, const double* p_cy, const double* p_cthr, size_t p_cn,
+    int noise_estimator, double noise_window_da, double noise_fraction,
+    int noise_min_neighbors, double min_intensity, double noise_sigma,
+    int noise_iterations, double noise_clip_sigma, double centroid_mz_tolerance_da,
+    std::vector<double>& out_mmz, std::vector<double>& out_my, std::vector<double>& out_mthr,
+    std::vector<double>& thr_scratch, std::vector<double>& est_scratch,
+    std::vector<double>& kmz_scratch, std::vector<double>& ky_scratch, std::vector<double>& kthr_scratch
+) {
+    kmz_scratch.clear();
+    ky_scratch.clear();
+    kthr_scratch.clear();
+    if (noise_estimator == 0) {
+        estimate_robust_bins_cpp(p_cmz, p_cy, p_cn, noise_window_da,
+                                 noise_fraction, noise_min_neighbors,
+                                 min_intensity, noise_sigma, thr_scratch, est_scratch);
+    } else {
+        estimate_bins_cpp(p_cmz, p_cy, p_cn, noise_window_da,
+                          noise_fraction, noise_min_neighbors, min_intensity,
+                          noise_estimator == 2, noise_iterations,
+                          noise_clip_sigma, noise_sigma, thr_scratch, est_scratch);
+    }
+    if (kmz_scratch.capacity() < p_cn) {
+        kmz_scratch.reserve(p_cn);
+        ky_scratch.reserve(p_cn);
+        kthr_scratch.reserve(p_cn);
+    }
+    for (size_t i = 0; i < p_cn; ++i) {
+        double t = std::max(thr_scratch[i], p_cthr[i]);
+        if (p_cy[i] > t && p_cmz[i] > 0.0 && p_cmz[i] < 100000.0) {
+            kmz_scratch.push_back(p_cmz[i]);
+            ky_scratch.push_back(p_cy[i]);
+            kthr_scratch.push_back(t);
+        }
+    }
+    merge_centroids_cpp(kmz_scratch.data(), ky_scratch.data(), kthr_scratch.data(), kmz_scratch.size(),
+                        centroid_mz_tolerance_da, out_mmz, out_my, out_mthr);
+}
+
+// ============================================================================
 // PostFilterPol O(log N) mz-sorted index (zero-copy in-place American Flag Sort)
 // ============================================================================
 
@@ -305,9 +413,23 @@ void PostFilterPol::build_mz_index(int n_threads) {
     }
     auto cmp_mz = [](const SortedPt& a, const SortedPt& b) { return a.mz < b.mz; };
     double min_mz = pts[0].mz, max_mz = pts[0].mz;
+    bool all_finite = std::isfinite(min_mz);
     for (size_t i = 1; i < n_pts; ++i) {
-        if (pts[i].mz < min_mz) min_mz = pts[i].mz;
-        if (pts[i].mz > max_mz) max_mz = pts[i].mz;
+        double m = pts[i].mz;
+        if (!std::isfinite(m)) {
+            all_finite = false;
+            break;
+        }
+        if (m < min_mz) min_mz = m;
+        if (m > max_mz) max_mz = m;
+    }
+    if (!all_finite) {
+        auto fin_end = std::partition(pts.begin(), pts.end(), [](const SortedPt& p) {
+            return std::isfinite(p.mz);
+        });
+        std::sort(pts.begin(), fin_end, cmp_mz);
+        index_built = true;
+        return;
     }
     if (n_pts <= 4096 || max_mz <= min_mz || (max_mz - min_mz) >= 200000.0) {
         std::sort(pts.begin(), pts.end(), cmp_mz);
@@ -346,6 +468,7 @@ void PostFilterPol::build_mz_index(int n_threads) {
                 while (cur_pos[tb] < end_tb && bucket_of(pts[cur_pos[tb]].mz) == tb) {
                     ++cur_pos[tb];
                 }
+                if (cur_pos[tb] >= end_tb) break;
                 std::swap(cur, pts[cur_pos[tb]++]);
                 tb = bucket_of(cur.mz);
             }
@@ -924,7 +1047,32 @@ std::vector<PilotPolResult> run_pilot_calibration_cpp(
         }
     };
 
-    bool use_pcache = cfg.profile_centroid &&
+    bool pilot_cache_matches =
+        cfg.profile_centroid && file.pilot_cache.valid &&
+        file.pilot_cache.n_regions == n_regions &&
+        file.pilot_cache.has_scan.size() == n_scans &&
+        file.pilot_cache.mz_breaks == cfg.mz_breaks &&
+        file.pilot_cache.tuning_peak_limit == cfg.tuning_peak_limit &&
+        file.pilot_cache.tuning_search_da == cfg.tuning_search_da &&
+        file.pilot_cache.tuning_search_ppm == cfg.tuning_search_ppm &&
+        file.pilot_cache.noise_window_da == cfg.noise_window_da &&
+        file.pilot_cache.profile_min_points == cfg.profile_min_points &&
+        file.pilot_cache.profile_gap_factor == cfg.profile_gap_factor;
+
+    auto scan_uses_pilot_cache = [&](size_t s) -> bool {
+        return pilot_cache_matches && !ms1.centroided[s] && file.pilot_cache.has_scan[s];
+    };
+
+    bool any_uncovered_prof = false;
+    if (cfg.profile_centroid) {
+        for (size_t s = 0; s < n_scans; ++s) {
+            if (!ms1.centroided[s] && !scan_uses_pilot_cache(s)) {
+                any_uncovered_prof = true;
+                break;
+            }
+        }
+    }
+    bool use_pcache = any_uncovered_prof &&
                       file.ensure_profile_cache(
                           cfg.noise_window_da, cfg.profile_min_points, cfg.profile_gap_factor, n_threads
                       );
@@ -944,6 +1092,7 @@ std::vector<PilotPolResult> run_pilot_calibration_cpp(
 
     std::vector<double> ms1_batch_buf;
     std::vector<double> pcache_batch_buf;
+    std::vector<double> pilot_batch_buf;
 
     auto prep_pilot_scan = [&](size_t s, size_t b0, PilotScanPrep& out, PilotWorkerScratch& ws) {
         try {
@@ -987,59 +1136,12 @@ std::vector<PilotPolResult> run_pilot_calibration_cpp(
                 }
             }
 
-            ws.sel_idx.clear();
-            ws.cuts.resize(n_regions + 1);
-            ws.cuts[0] = 0;
-            for (size_t r = 0; r < cfg.mz_breaks.size(); ++r) {
-                ws.cuts[r + 1] = static_cast<size_t>(std::lower_bound(cur_mz, cur_mz + cur_n, cfg.mz_breaks[r]) - cur_mz);
-            }
-            ws.cuts[n_regions] = cur_n;
-            out.sel_counts.assign(n_regions, 0);
-            for (size_t r = 0; r < n_regions; ++r) {
-                size_t a = ws.cuts[r], b = ws.cuts[r + 1];
-                size_t len = b - a;
-                if (static_cast<int>(len) <= cfg.tuning_peak_limit) {
-                    for (size_t i = a; i < b; ++i) ws.sel_idx.push_back(i);
-                    out.sel_counts[r] = static_cast<int64_t>(len);
-                } else {
-                    ws.vbuf.assign(cur_y + a, cur_y + b);
-                    size_t kth = len - static_cast<size_t>(cfg.tuning_peak_limit);
-                    std::nth_element(ws.vbuf.begin(), ws.vbuf.begin() + kth, ws.vbuf.end());
-                    double cutoff = ws.vbuf[kth];
-                    size_t higher_cnt = 0;
-                    for (size_t i = a; i < b; ++i) if (cur_y[i] > cutoff) ++higher_cnt;
-                    size_t tied_rem = static_cast<size_t>(cfg.tuning_peak_limit) - higher_cnt;
-                    for (size_t i = a; i < b; ++i) {
-                        if (cur_y[i] > cutoff) {
-                            ws.sel_idx.push_back(i);
-                        } else if (cur_y[i] == cutoff && tied_rem > 0) {
-                            ws.sel_idx.push_back(i);
-                            --tied_rem;
-                        }
-                    }
-                    out.sel_counts[r] = cfg.tuning_peak_limit;
-                }
-            }
-            size_t ns = ws.sel_idx.size();
-            out.sel_mz.resize(ns);
-            out.sel_y.resize(ns);
-            out.sel_flags.assign(ns, 0.0);
-            for (size_t k = 0; k < ns; ++k) {
-                size_t i = ws.sel_idx[k];
-                double m = cur_mz[i], yi = cur_y[i];
-                out.sel_mz[k] = m;
-                out.sel_y[k] = yi;
-                double tol = std::max(cfg.tuning_search_da, m * cfg.tuning_search_ppm * 1e-6);
-                size_t lo = static_cast<size_t>(std::lower_bound(cur_mz, cur_mz + cur_n, m - tol) - cur_mz);
-                size_t hi = static_cast<size_t>(std::upper_bound(cur_mz, cur_mz + cur_n, m + tol) - cur_mz);
-                double thresh = yi * 0.2;
-                for (size_t j = lo; j < hi; ++j) {
-                    if (j != i && cur_y[j] >= thresh) {
-                        out.sel_flags[k] = 1.0;
-                        break;
-                    }
-                }
-            }
+            prepare_pilot_scan_centroids_cpp(
+                cur_mz, cur_y, cur_n, cfg.mz_breaks, cfg.tuning_peak_limit,
+                cfg.tuning_search_da, cfg.tuning_search_ppm,
+                out.sel_mz, out.sel_y, out.sel_flags, out.sel_counts,
+                ws.sel_idx, ws.cuts, ws.vbuf
+            );
         } catch (const std::exception& e) {
             out.error = e.what();
         }
@@ -1054,44 +1156,59 @@ std::vector<PilotPolResult> run_pilot_calibration_cpp(
     PilotScanPrep single_prep;
     const auto& ms1_offs = ms1.offsets();
     const auto& pc_offs = file.profile_cache.data.offsets;
+    const auto& plt_offs = file.pilot_cache.data.offsets;
 
     for (size_t b0 = 0; b0 < n_scans; ) {
         size_t b1 = b0;
         size_t b_ms1_pts = 0;
         size_t b_pc_pts = 0;
+        size_t b_plt_pts = 0;
         bool need_ms1 = false;
         bool need_pc = false;
+        bool need_plt = false;
+        size_t work_scans = 0;
         while (b1 < n_scans && (b1 - b0) < BATCH_MAX_SCANS) {
-            bool use_pc = (!ms1.centroided[b1] && use_pcache);
-            size_t m_sp = static_cast<size_t>(ms1_offs[b1 + 1] - ms1_offs[b1]);
-            size_t p_sp = (use_pcache && b1 + 1 < pc_offs.size())
+            bool use_plt = scan_uses_pilot_cache(b1);
+            bool use_pc = (!use_plt && !ms1.centroided[b1] && use_pcache);
+            size_t m_sp = (!use_plt && !use_pc) ? static_cast<size_t>(ms1_offs[b1 + 1] - ms1_offs[b1]) : 0;
+            size_t p_sp = (use_pc && b1 + 1 < pc_offs.size())
                               ? static_cast<size_t>(pc_offs[b1 + 1] - pc_offs[b1])
+                              : 0;
+            size_t q_sp = (use_plt && b1 + 1 < plt_offs.size())
+                              ? static_cast<size_t>(plt_offs[b1 + 1] - plt_offs[b1])
                               : 0;
             size_t next_m = b_ms1_pts + m_sp;
             size_t next_p = b_pc_pts + p_sp;
-            if (b1 > b0 && (next_m > BATCH_MAX_POINTS || next_p > BATCH_MAX_POINTS)) break;
+            size_t next_q = b_plt_pts + q_sp;
+            if (b1 > b0 && (next_m > BATCH_MAX_POINTS || next_p > BATCH_MAX_POINTS || next_q > BATCH_MAX_POINTS))
+                break;
             b_ms1_pts = next_m;
             b_pc_pts = next_p;
-            if (use_pc) need_pc = true;
-            else need_ms1 = true;
+            b_plt_pts = next_q;
+            if (use_plt) need_plt = true;
+            else if (use_pc) { need_pc = true; ++work_scans; }
+            else { need_ms1 = true; ++work_scans; }
             ++b1;
         }
         size_t bsz = b1 - b0;
         if (need_ms1 && ms1.spilled()) ms1.read_batch(b0, b1, ms1_batch_buf);
         if (need_pc && file.profile_cache.data.spilled) file.profile_cache.data.read_batch(b0, b1, pcache_batch_buf);
+        if (need_plt && file.pilot_cache.data.spilled) file.pilot_cache.data.read_batch(b0, b1, pilot_batch_buf);
 
-        bool parallel = (n_threads > 1 && bsz >= 4);
+        bool parallel = (n_threads > 1 && work_scans >= 4);
         if (parallel) {
             batch_prep.resize(bsz);
             std::atomic<size_t> nxt{0};
-            int nt = std::min<int>(n_threads, static_cast<int>(bsz));
+            int nt = std::min<int>(n_threads, static_cast<int>(work_scans));
             pool.run(nt, [&](int wid) {
                 auto& ws = worker_sc[static_cast<size_t>(wid)];
                 while (true) {
                     size_t k = nxt.fetch_add(1, std::memory_order_relaxed);
                     if (k >= bsz) break;
+                    size_t s = b0 + k;
+                    if (scan_uses_pilot_cache(s)) continue;
                     batch_prep[k].error.clear();
-                    prep_pilot_scan(b0 + k, b0, batch_prep[k], ws);
+                    prep_pilot_scan(s, b0, batch_prep[k], ws);
                 }
             });
         }
@@ -1142,18 +1259,32 @@ std::vector<PilotPolResult> run_pilot_calibration_cpp(
             }
             st.block_scans += 1;
 
-            PilotScanPrep* pp = nullptr;
-            if (parallel) {
-                pp = &batch_prep[k];
+            const double* smz_p = nullptr;
+            const double* sy_p = nullptr;
+            const double* sfl_p = nullptr;
+            size_t sn = 0;
+            if (scan_uses_pilot_cache(s)) {
+                file.pilot_cache.data.batch_slice(s, b0, pilot_batch_buf, smz_p, sy_p, sfl_p, sn);
+                const int64_t* scnt = file.pilot_cache.sel_counts.data() + s * n_regions;
+                for (size_t r = 0; r < n_regions; ++r) st.res.selected_centroids[r] += scnt[r];
             } else {
-                single_prep.error.clear();
-                prep_pilot_scan(s, b0, single_prep, worker_sc[0]);
-                pp = &single_prep;
+                PilotScanPrep* pp = nullptr;
+                if (parallel) {
+                    pp = &batch_prep[k];
+                } else {
+                    single_prep.error.clear();
+                    prep_pilot_scan(s, b0, single_prep, worker_sc[0]);
+                    pp = &single_prep;
+                }
+                if (!pp->error.empty()) throw std::runtime_error(pp->error);
+                for (size_t r = 0; r < n_regions; ++r) st.res.selected_centroids[r] += pp->sel_counts[r];
+                smz_p = pp->sel_mz.data();
+                sy_p = pp->sel_y.data();
+                sfl_p = pp->sel_flags.data();
+                sn = pp->sel_mz.size();
             }
-            if (!pp->error.empty()) throw std::runtime_error(pp->error);
-            for (size_t r = 0; r < n_regions; ++r) st.res.selected_centroids[r] += pp->sel_counts[r];
             st.tracker.advance(
-                pp->sel_mz.data(), pp->sel_y.data(), pp->sel_flags.data(), pp->sel_mz.size(),
+                smz_p, sy_p, sfl_p, sn,
                 rt, -1, cfg.tuning_search_ppm, cfg.tuning_search_da, empty_regions,
                 1, cfg.max_gap_seconds, 5,
                 [&](int32_t h, int32_t nn, const std::vector<TracePool::Block>& blks) {
@@ -1350,10 +1481,11 @@ static void eval_eic_bleed_indexed(
     const std::vector<FeatureRecCpp>& features,
     const PolarityConfigCpp& eff,
     std::vector<uint8_t>& drop_flags,
-    int n_threads
+    FixedThreadPool& pool
 ) {
     size_t n_scans = pf.scan_rts.size();
     if (n_scans < 40 || (pf.scan_rts.back() - pf.scan_rts.front()) < 60.0) return;
+    int n_threads = pool.size();
     pf.build_mz_index(n_threads);
     double total_rt = pf.scan_rts.back() - pf.scan_rts.front();
     size_t step = std::max<size_t>(1, n_scans / 400);
@@ -1499,15 +1631,12 @@ static void eval_eic_bleed_indexed(
     if (n_threads > 1 && nf >= 256) {
         int nt = std::min<int>(n_threads, static_cast<int>(nf / 64));
         if (nt < 1) nt = 1;
-        std::vector<std::thread> ths;
-        ths.reserve(static_cast<size_t>(nt));
         size_t chunk = (nf + static_cast<size_t>(nt) - 1) / static_cast<size_t>(nt);
-        for (int t = 0; t < nt; ++t) {
-            size_t a = static_cast<size_t>(t) * chunk;
+        pool.run(nt, [&](int wid) {
+            size_t a = static_cast<size_t>(wid) * chunk;
             size_t b = std::min(nf, a + chunk);
-            if (a < b) ths.emplace_back(worker, a, b);
-        }
-        for (auto& th : ths) th.join();
+            if (a < b) worker(a, b);
+        });
     } else {
         worker(0, nf);
     }
@@ -1816,12 +1945,41 @@ std::unique_ptr<ExtractedState> extract_features_cpp(
 
     bool need_pf = keep_post_ms1 || do_eic_bleed;
 
-    // Pre-build profile centroid cache ONCE before parallel batching so threads read immutably.
+    auto scan_uses_preproc_cache = [&](size_t s, const PolarityConfigCpp& cfg) -> bool {
+        const auto& pc = file.preproc_cache;
+        return !ms1.centroided[s] && cfg.profile_centroid && cfg.noise_mode != 0 &&
+               cfg.min_intensity == 0.0 && pc.valid &&
+               s < pc.has_scan.size() && pc.has_scan[s] != 0 &&
+               pc.noise_estimator == cfg.noise_estimator &&
+               pc.noise_window_da == cfg.noise_window_da &&
+               pc.noise_fraction == cfg.noise_fraction &&
+               pc.noise_min_neighbors == cfg.noise_min_neighbors &&
+               pc.min_intensity == cfg.min_intensity &&
+               pc.noise_sigma == cfg.noise_sigma &&
+               pc.noise_iterations == cfg.noise_iterations &&
+               pc.noise_clip_sigma == cfg.noise_clip_sigma &&
+               pc.centroid_mz_tolerance_da == cfg.centroid_mz_tolerance_da &&
+               pc.profile_min_points == cfg.profile_min_points &&
+               pc.profile_gap_factor == cfg.profile_gap_factor;
+    };
+
+    // Pre-build profile centroid cache ONCE only if any in-range profile scan is not already postfiltered.
     bool pcache_ready = false;
     if (default_cfg.profile_centroid && default_cfg.noise_mode != 0 && default_cfg.min_intensity == 0.0) {
-        pcache_ready = file.ensure_profile_cache(
-            default_cfg.noise_window_da, default_cfg.profile_min_points, default_cfg.profile_gap_factor, n_threads
-        );
+        bool any_uncovered = false;
+        for (size_t s = 0; s < n_scans; ++s) {
+            double rt = ms1.rts[s];
+            if (!(rt >= 0.0 && rt <= 600000.0)) continue;
+            if (!ms1.centroided[s] && !scan_uses_preproc_cache(s, get_cfg(ms1.polarities[s]))) {
+                any_uncovered = true;
+                break;
+            }
+        }
+        if (any_uncovered) {
+            pcache_ready = file.ensure_profile_cache(
+                default_cfg.noise_window_da, default_cfg.profile_min_points, default_cfg.profile_gap_factor, n_threads
+            );
+        }
     }
 
     struct PreprocWorkerScratch {
@@ -1837,6 +1995,7 @@ std::unique_ptr<ExtractedState> extract_features_cpp(
 
     std::vector<double> ms1_batch_buf;
     std::vector<double> pcache_batch_buf;
+    std::vector<double> preproc_batch_buf;
 
     auto scan_uses_pcache = [&](size_t s, const PolarityConfigCpp& cfg) -> bool {
         return !ms1.centroided[s] && cfg.profile_centroid && cfg.noise_mode != 0 &&
@@ -1875,6 +2034,8 @@ std::unique_ptr<ExtractedState> extract_features_cpp(
                         ws.kthr.push_back(ws.thr[i]);
                     }
                 }
+                merge_centroids_cpp(ws.kmz.data(), ws.ky.data(), ws.kthr.data(), ws.kmz.size(),
+                                    cfg.centroid_mz_tolerance_da, out.mmz, out.my, out.mthr);
             } else {
                 if (!cfg.profile_centroid)
                     throw std::runtime_error("Profile MS1 spectrum; set --profile-mode centroid to process it");
@@ -1888,6 +2049,8 @@ std::unique_ptr<ExtractedState> extract_features_cpp(
                     centroid_profile_cpp(smz, sy, ws.prof_sc.base_raw.data(), ws.supp.data(), n,
                                          cfg.profile_min_points, cfg.profile_gap_factor,
                                          ws.kmz, ws.ky, ws.kthr, &ws.prof_sc);
+                    merge_centroids_cpp(ws.kmz.data(), ws.ky.data(), ws.kthr.data(), ws.kmz.size(),
+                                        cfg.centroid_mz_tolerance_da, out.mmz, out.my, out.mthr);
                 } else {
                     const double* p_cmz = nullptr;
                     const double* p_cy = nullptr;
@@ -1912,29 +2075,16 @@ std::unique_ptr<ExtractedState> extract_features_cpp(
                         p_cthr = ws.cthr.data();
                         p_cn = ws.cmz.size();
                     }
-                    if (cfg.noise_estimator == 0) {
-                        estimate_robust_bins_cpp(p_cmz, p_cy, p_cn, cfg.noise_window_da,
-                                                 cfg.noise_fraction, cfg.noise_min_neighbors,
-                                                 cfg.min_intensity, cfg.noise_sigma, ws.thr, ws.scratch);
-                    } else {
-                        estimate_bins_cpp(p_cmz, p_cy, p_cn, cfg.noise_window_da,
-                                          cfg.noise_fraction, cfg.noise_min_neighbors, cfg.min_intensity,
-                                          cfg.noise_estimator == 2, cfg.noise_iterations,
-                                          cfg.noise_clip_sigma, cfg.noise_sigma, ws.thr, ws.scratch);
-                    }
-                    if (ws.kmz.capacity() < p_cn) { ws.kmz.reserve(p_cn); ws.ky.reserve(p_cn); ws.kthr.reserve(p_cn); }
-                    for (size_t i = 0; i < p_cn; ++i) {
-                        double t = std::max(ws.thr[i], p_cthr[i]);
-                        if (p_cy[i] > t && p_cmz[i] > 0.0 && p_cmz[i] < 100000.0) {
-                            ws.kmz.push_back(p_cmz[i]);
-                            ws.ky.push_back(p_cy[i]);
-                            ws.kthr.push_back(t);
-                        }
-                    }
+                    filter_profile_centroids_cpp(
+                        p_cmz, p_cy, p_cthr, p_cn,
+                        cfg.noise_estimator, cfg.noise_window_da, cfg.noise_fraction,
+                        cfg.noise_min_neighbors, cfg.min_intensity, cfg.noise_sigma,
+                        cfg.noise_iterations, cfg.noise_clip_sigma, cfg.centroid_mz_tolerance_da,
+                        out.mmz, out.my, out.mthr,
+                        ws.thr, ws.scratch, ws.kmz, ws.ky, ws.kthr
+                    );
                 }
             }
-            merge_centroids_cpp(ws.kmz.data(), ws.ky.data(), ws.kthr.data(), ws.kmz.size(),
-                                cfg.centroid_mz_tolerance_da, out.mmz, out.my, out.mthr);
         } catch (const std::exception& e) {
             out.error = e.what();
         }
@@ -1947,37 +2097,54 @@ std::unique_ptr<ExtractedState> extract_features_cpp(
     PreprocScan single_pp;
     const auto& ms1_offs = ms1.offsets();
     const auto& pc_offs = file.profile_cache.data.offsets;
+    const auto& pre_offs = file.preproc_cache.data.offsets;
 
     for (size_t b0 = 0; b0 < n_scans; ) {
         size_t b1 = b0;
         size_t b_ms1_pts = 0;
         size_t b_pc_pts = 0;
+        size_t b_pre_pts = 0;
         bool need_ms1 = false;
         bool need_pc = false;
+        bool need_pre = false;
+        size_t work_scans = 0;
         while (b1 < n_scans && (b1 - b0) < BATCH_MAX_SCANS) {
-            bool use_pc = scan_uses_pcache(b1, get_cfg(ms1.polarities[b1]));
-            size_t m_sp = static_cast<size_t>(ms1_offs[b1 + 1] - ms1_offs[b1]);
-            size_t p_sp = (pcache_ready && b1 + 1 < pc_offs.size())
+            const auto& cfg_b1 = get_cfg(ms1.polarities[b1]);
+            bool in_rt = (ms1.rts[b1] >= 0.0 && ms1.rts[b1] <= 600000.0);
+            bool use_pre = in_rt && scan_uses_preproc_cache(b1, cfg_b1);
+            bool use_pc = in_rt && !use_pre && scan_uses_pcache(b1, cfg_b1);
+            size_t m_sp = (in_rt && !use_pre && !use_pc) ? static_cast<size_t>(ms1_offs[b1 + 1] - ms1_offs[b1]) : 0;
+            size_t p_sp = (use_pc && b1 + 1 < pc_offs.size())
                               ? static_cast<size_t>(pc_offs[b1 + 1] - pc_offs[b1])
+                              : 0;
+            size_t r_sp = (use_pre && b1 + 1 < pre_offs.size())
+                              ? static_cast<size_t>(pre_offs[b1 + 1] - pre_offs[b1])
                               : 0;
             size_t next_m = b_ms1_pts + m_sp;
             size_t next_p = b_pc_pts + p_sp;
-            if (b1 > b0 && (next_m > BATCH_MAX_POINTS || next_p > BATCH_MAX_POINTS)) break;
+            size_t next_r = b_pre_pts + r_sp;
+            if (b1 > b0 && (next_m > BATCH_MAX_POINTS || next_p > BATCH_MAX_POINTS || next_r > BATCH_MAX_POINTS))
+                break;
             b_ms1_pts = next_m;
             b_pc_pts = next_p;
-            if (use_pc) need_pc = true;
-            else need_ms1 = true;
+            b_pre_pts = next_r;
+            if (in_rt) {
+                if (use_pre) need_pre = true;
+                else if (use_pc) { need_pc = true; ++work_scans; }
+                else { need_ms1 = true; ++work_scans; }
+            }
             ++b1;
         }
         size_t bsz = b1 - b0;
         if (need_ms1 && ms1.spilled()) ms1.read_batch(b0, b1, ms1_batch_buf);
         if (need_pc && file.profile_cache.data.spilled) file.profile_cache.data.read_batch(b0, b1, pcache_batch_buf);
+        if (need_pre && file.preproc_cache.data.spilled) file.preproc_cache.data.read_batch(b0, b1, preproc_batch_buf);
 
-        bool parallel = (n_threads > 1 && bsz >= 4);
+        bool parallel = (n_threads > 1 && work_scans >= 4);
         if (parallel) {
             batch_pp.resize(bsz);
             std::atomic<size_t> nxt{0};
-            int nt = std::min<int>(n_threads, static_cast<int>(bsz));
+            int nt = std::min<int>(n_threads, static_cast<int>(work_scans));
             pool.run(nt, [&](int wid) {
                 auto& ws = pp_scratches[static_cast<size_t>(wid)];
                 while (true) {
@@ -1987,7 +2154,9 @@ std::unique_ptr<ExtractedState> extract_features_cpp(
                     batch_pp[k].error.clear();
                     double rt = ms1.rts[s];
                     if (!(rt >= 0.0 && rt <= 600000.0)) continue;
-                    preprocess_one_scan(s, b0, get_cfg(ms1.polarities[s]), batch_pp[k], ws);
+                    const auto& cfg_s = get_cfg(ms1.polarities[s]);
+                    if (scan_uses_preproc_cache(s, cfg_s)) continue;
+                    preprocess_one_scan(s, b0, cfg_s, batch_pp[k], ws);
                 }
             });
         }
@@ -2023,34 +2192,45 @@ std::unique_ptr<ExtractedState> extract_features_cpp(
             if (ms1.im_array_collapsed[s]) state->im_array_spectra += 1;
             if (ms1.im_profile_inferred[s]) state->im_profile_inferred_frames += 1;
 
-            PreprocScan* pp = nullptr;
-            if (parallel) {
-                pp = &batch_pp[k];
+            const double* mmz_p = nullptr;
+            const double* my_p = nullptr;
+            const double* mthr_p = nullptr;
+            size_t m = 0;
+            if (scan_uses_preproc_cache(s, cfg)) {
+                file.preproc_cache.data.batch_slice(s, b0, preproc_batch_buf, mmz_p, my_p, mthr_p, m);
             } else {
-                single_pp.error.clear();
-                preprocess_one_scan(s, b0, cfg, single_pp, pp_scratches[0]);
-                pp = &single_pp;
+                PreprocScan* pp = nullptr;
+                if (parallel) {
+                    pp = &batch_pp[k];
+                } else {
+                    single_pp.error.clear();
+                    preprocess_one_scan(s, b0, cfg, single_pp, pp_scratches[0]);
+                    pp = &single_pp;
+                }
+                if (!pp->error.empty()) throw std::runtime_error(pp->error);
+                mmz_p = pp->mmz.data();
+                my_p = pp->my.data();
+                mthr_p = pp->mthr.data();
+                m = pp->mmz.size();
             }
-            if (!pp->error.empty()) throw std::runtime_error(pp->error);
-            state->retained_centroids += static_cast<int64_t>(pp->mmz.size());
+            state->retained_centroids += static_cast<int64_t>(m);
 
             if (need_pf) {
                 auto& pf = state->post_ms1[pol];
                 int32_t sc_idx = static_cast<int32_t>(pf.scan_rts.size());
                 pf.scan_rts.push_back(rt);
-                size_t m = pp->mmz.size();
                 if (m > 0) {
                     size_t old_sz = pf.pts.size();
                     pf.pts.resize(old_sz + m);
                     SortedPt* dst = pf.pts.data() + old_sz;
                     for (size_t i = 0; i < m; ++i) {
-                        dst[i] = {pp->mmz[i], pp->my[i], sc_idx};
+                        dst[i] = {mmz_p[i], my_p[i], sc_idx};
                     }
                 }
             }
 
             ctx.tracker.advance(
-                pp->mmz.data(), pp->my.data(), pp->mthr.data(), pp->mmz.size(),
+                mmz_p, my_p, mthr_p, m,
                 rt, ms1.spectrum_index[s],
                 cfg.mz_tolerance_ppm, cfg.mz_tolerance_da, cfg.regions,
                 cfg.max_gap_scans, cfg.max_gap_seconds, cfg.min_scans,
@@ -2065,6 +2245,7 @@ std::unique_ptr<ExtractedState> extract_features_cpp(
     // Release transient batch buffers before sorting PostFilterPol & EIC bleed check
     std::vector<double>().swap(ms1_batch_buf);
     std::vector<double>().swap(pcache_batch_buf);
+    std::vector<double>().swap(preproc_batch_buf);
     std::vector<PreprocScan>().swap(batch_pp);
     std::vector<PreprocWorkerScratch>().swap(pp_scratches);
 
@@ -2094,7 +2275,7 @@ std::unique_ptr<ExtractedState> extract_features_cpp(
         for (auto& kv : idxs_by_pol) {
             auto pit = state->post_ms1.find(kv.first);
             if (pit == state->post_ms1.end()) continue;
-            eval_eic_bleed_indexed(pit->second, kv.second, state->features, get_cfg(kv.first), drop, n_threads);
+            eval_eic_bleed_indexed(pit->second, kv.second, state->features, get_cfg(kv.first), drop, pool);
         }
         size_t dropped = 0;
         std::vector<FeatureRecCpp> kept;

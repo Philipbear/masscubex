@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -92,7 +93,7 @@ struct PostProcessStats {
     int64_t ms2_missing_metadata = 0;
     int64_t ms2_ambiguous_polarity = 0;
     std::map<std::string, int64_t> ms2_unassigned_reasons;
-    std::vector<UnassignedMS2Rec> unassigned_ms2;
+    std::deque<UnassignedMS2Rec> unassigned_ms2;
     std::vector<PolarityInferenceRec> ms2_polarity_inferences;
     std::vector<int64_t> best_ms2_apex_fallback_feature_ids;
     std::vector<MS2RefFallbackRec> ms2_identifier_fallbacks;
