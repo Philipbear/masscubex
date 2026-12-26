@@ -458,7 +458,7 @@ static std::vector<MS2AssignRec> associate_ms2_cpp(
             auto score_of = [&](size_t fi, double& s0, double& s1, double& s2, double& s3) {
                 const auto& f = state.features[fi];
                 double dmz = std::abs(f.mz - rec.precursor_mz);
-                double inst = instantaneous_intensity_cpp(f, state, rec.rt, opts.group_ions);
+                double inst = instantaneous_intensity_cpp(f, state, rec.rt, opts.group_ions || opts.associate_ms2);
                 double h = f.has_peak_height ? f.peak_height : 0.0;
                 double eff_int = (inst > 0.0) ? inst : (0.05 * h);
                 double z = dmz / sigma_mz;

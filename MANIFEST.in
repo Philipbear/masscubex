@@ -2,4 +2,4 @@ include LICENSE NOTICE README.md
 recursive-include licenses *.txt
 recursive-include tests *.py *.json
 recursive-include docs *.md
-include src/masscubex/_native/*.hpp src/masscubex/_native/*.cpp
+include src/masscubex/_native_src/*.hpp src/masscubex/_native_src/*.cpp

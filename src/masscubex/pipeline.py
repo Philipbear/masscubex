@@ -92,7 +92,7 @@ def implementation_id():
         "native_pipeline.py",
     ):
         digest.update(Path(__file__).with_name(name).read_bytes())
-    native_dir = Path(__file__).with_name("_native")
+    native_dir = Path(__file__).with_name("_native_src")
     if native_dir.is_dir():
         for src_name in (
             "common.hpp",

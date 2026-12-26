@@ -12,8 +12,16 @@
 
 namespace mcx {
 
-struct StreamEOFError : std::runtime_error {
+struct StreamIOError : std::runtime_error {
     using std::runtime_error::runtime_error;
+};
+
+struct StreamEOFError : StreamIOError {
+    using StreamIOError::StreamIOError;
+};
+
+struct StreamBadGzipError : StreamIOError {
+    using StreamIOError::StreamIOError;
 };
 
 struct AcqMetadataError : std::runtime_error {

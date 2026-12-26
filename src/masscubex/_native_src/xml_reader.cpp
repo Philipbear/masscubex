@@ -684,8 +684,7 @@ static void decode_numpress_cpp(
             iv.push_back(prev1 + (prev1 - prev2) + diff);
         }
         out.resize(iv.size());
-        double inv_fp = 1.0 / fp;
-        for (size_t i = 0; i < iv.size(); ++i) out[i] = static_cast<double>(iv[i]) * inv_fp;
+        for (size_t i = 0; i < iv.size(); ++i) out[i] = static_cast<double>(iv[i]) / fp;
         return;
     }
     throw std::runtime_error("Unsupported MS-Numpress mode");
@@ -837,6 +836,11 @@ static std::string unescape_xml(std::string_view s) {
                         out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
                     } else if (cp < 0x10000) {
                         out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    } else if (cp <= 0x10FFFF) {
+                        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
                         out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
                         out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
                     }
@@ -1318,6 +1322,9 @@ private:
             if (ret == Z_BUF_ERROR) {
                 if (gz_zs_.avail_out == 0) break;
                 continue;
+            }
+            if (ret == Z_DATA_ERROR) {
+                throw StreamBadGzipError("Corrupt gzip stream");
             }
             throw StreamEOFError("Corrupt gzip stream");
         }
@@ -3227,11 +3234,14 @@ static std::unique_ptr<DecodedFile> read_file_core(
     std::string cur_group_id;
     CvMap cur_group_cv;
 
-    int8_t file_mode = -1;  // mzML fileContent or mzXML global dataProcessing centroided
+    int8_t file_mode = -1;  // mzML fileContent mode
+    bool has_file_mode_raw = false;
+    std::string file_mode_raw;  // mzXML global dataProcessing centroided
     bool effective_include_ms2 = opts.include_ms2;
     bool speculative_ms1_only = false;
     bool dropped_any_raw_profile = false;
     bool any_ms2_seen = false;
+    bool any_im_seen = false;
     bool decode_aborted = false;
     bool read_error_from_ms2 = false;
     bool all_prof_cached = opts.inline_profile_centroid;
@@ -3277,7 +3287,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
         if (out_acq_complete) *out_acq_complete = false;
         effective_include_ms2 = false;
         if ((decode_aborted && read_error_from_ms2) ||
-            (any_ms2_seen && (!unlabelled_det.buffer.empty() || !im_det.buffer.empty()))) {
+            (any_ms2_seen && (any_im_seen || !unlabelled_det.buffer.empty() || !im_det.buffer.empty()))) {
             if (out_need_reread_ms1_only) *out_need_reread_ms1_only = true;
             decode_aborted = true;
             batch.clear();
@@ -3343,7 +3353,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
                         out->profile_cache.mz.insert(out->profile_cache.mz.end(), it.prof_cmz.begin(), it.prof_cmz.end());
                         out->profile_cache.intensity.insert(out->profile_cache.intensity.end(), it.prof_cy.begin(), it.prof_cy.end());
                         out->profile_cache.thr.insert(out->profile_cache.thr.end(), it.prof_cthr.begin(), it.prof_cthr.end());
-                    } else if (dropped_any_raw_profile) {
+                    } else {
                         std::vector<double> base_raw, cmz, cy, cthr;
                         profile_baseline_bins_cpp(it.mz.data(), it.intensity.data(), it.mz.size(), opts.noise_window_da, base_raw);
                         centroid_profile_cpp(it.mz.data(), it.intensity.data(), base_raw.data(), base_raw.data(),
@@ -3351,12 +3361,6 @@ static std::unique_ptr<DecodedFile> read_file_core(
                         out->profile_cache.mz.insert(out->profile_cache.mz.end(), cmz.begin(), cmz.end());
                         out->profile_cache.intensity.insert(out->profile_cache.intensity.end(), cy.begin(), cy.end());
                         out->profile_cache.thr.insert(out->profile_cache.thr.end(), cthr.begin(), cthr.end());
-                    } else {
-                        all_prof_cached = false;
-                        std::vector<int64_t>().swap(out->profile_cache.offsets);
-                        std::vector<double>().swap(out->profile_cache.mz);
-                        std::vector<double>().swap(out->profile_cache.intensity);
-                        std::vector<double>().swap(out->profile_cache.thr);
                     }
                 }
                 if (all_prof_cached) {
@@ -3633,8 +3637,12 @@ static std::unique_ptr<DecodedFile> read_file_core(
                 if (st.flag == "1" || st.flag == "true") job.mode = 1;
                 else if (st.flag == "0" || st.flag == "false") job.mode = 0;
                 else throw std::runtime_error("Invalid centroided value: " + st.flag);
+            } else if (has_file_mode_raw) {
+                if (file_mode_raw == "1" || file_mode_raw == "true") job.mode = 1;
+                else if (file_mode_raw == "0" || file_mode_raw == "false") job.mode = 0;
+                else throw std::runtime_error("Invalid centroided value: " + file_mode_raw);
             } else {
-                job.mode = file_mode;
+                job.mode = -1;
             }
             if (lv == 1) {
                 job.inferred_repr = (job.mode == -1 && opts.infer_ms1_representation && !opts.assume_centroid);
@@ -3764,6 +3772,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
                 if (has_faims)
                     throw std::runtime_error("FAIMS-resolved MS1 scans (MS:1001581) cannot be collapsed across compensation voltages");
                 bool has_im = has_finite_cv(scan_merged_cv, "MS:1002476", dummy) || has_finite_cv(scan_merged_cv, "MS:1002815", dummy);
+                if (has_im || sp_has_im_array) any_im_seen = true;
                 if ((has_im || sp_has_im_array) && !opts.im_collapse)
                     throw std::runtime_error("Ion-mobility-resolved MS1 scans must be collapsed before extraction");
                 job.has_im_scan = has_im;
@@ -3839,7 +3848,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
         int kind = 0;
         try {
             kind = xs.next_tag(tag, attrs);
-        } catch (const StreamEOFError&) {
+        } catch (const StreamIOError&) {
             throw;
         } catch (const std::exception& e) {
             if (acq_ptr && !acq_ptr->frozen) throw AcqMetadataError(e.what());
@@ -3918,7 +3927,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
                             bool ok = false;
                             try {
                                 ok = xs.skip_element_content("binary");
-                            } catch (const StreamEOFError&) {
+                            } catch (const StreamIOError&) {
                                 throw;
                             } catch (const std::exception& e) {
                                 if (acq_ptr && !acq_ptr->frozen) throw AcqMetadataError(e.what());
@@ -3985,7 +3994,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
                                 ok = arr_valid
                                          ? xs.capture_element_view("binary", arr.raw_ptr, arr.raw_len, arr.text)
                                          : xs.skip_element_content("binary");
-                            } catch (const StreamEOFError&) {
+                            } catch (const StreamIOError&) {
                                 throw;
                             } catch (const std::exception& e) {
                                 if (acq_ptr && !acq_ptr->frozen) throw AcqMetadataError(e.what());
@@ -4095,7 +4104,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
                         size_t max_b = (acq_ptr && !acq_ptr->frozen) ? 128 : 0;
                         try {
                             ok = xs.capture_element_text("precursorMz", ptext, max_b);
-                        } catch (const StreamEOFError&) {
+                        } catch (const StreamIOError&) {
                             throw;
                         } catch (const std::exception& e) {
                             if (acq_ptr && !acq_ptr->frozen) throw AcqMetadataError(e.what());
@@ -4144,7 +4153,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
                             bool ok = false;
                             try {
                                 ok = xs.skip_element_content("peaks");
-                            } catch (const StreamEOFError&) {
+                            } catch (const StreamIOError&) {
                                 throw;
                             } catch (const std::exception& e) {
                                 if (acq_ptr && !acq_ptr->frozen) throw AcqMetadataError(e.what());
@@ -4165,35 +4174,11 @@ static std::unique_ptr<DecodedFile> read_file_core(
                         }
                     } else {
                         RawBinaryArray arr;
-                        bool arr_valid = true;
-                        try {
-                            std::string_view ct = has_attr(attrs, "compressionType") ? get_attr(attrs, "compressionType") : "none";
-                            if (ct == "none") arr.comp = 0;
-                            else if (ct == "zlib") arr.comp = 1;
-                            else throw std::runtime_error("Unsupported mzXML compression: " + std::string(ct));
-                            std::string_view bo = has_attr(attrs, "byteOrder") ? get_attr(attrs, "byteOrder") : "network";
-                            if (bo == "little") arr.big_endian = false;
-                            else if (bo == "network" || bo == "big") arr.big_endian = true;
-                            else throw std::runtime_error("Unsupported mzXML byteOrder: " + std::string(bo));
-                            std::string_view pr = get_attr(attrs, "precision");
-                            if (pr == "32") arr.bits = 32;
-                            else if (pr == "64") arr.bits = 64;
-                            else throw std::runtime_error("Unsupported mzXML precision: " + std::string(pr));
-                            std::string_view po = has_attr(attrs, "pairOrder") ? get_attr(attrs, "pairOrder")
-                                                : (has_attr(attrs, "contentType") ? get_attr(attrs, "contentType") : "m/z-int");
-                            if (po != "m/z-int" && po != "m/z-intensity")
-                                throw std::runtime_error("Unsupported mzXML peak ordering: " + std::string(po));
-                        } catch (const std::exception& e) {
-                            handle_read_error(e.what(), is_lv2);
-                            arr_valid = false;
-                        }
                         if (kind == 1) {
                             bool ok = false;
                             try {
-                                ok = arr_valid
-                                         ? xs.capture_element_view("peaks", arr.raw_ptr, arr.raw_len, arr.text)
-                                         : xs.skip_element_content("peaks");
-                            } catch (const StreamEOFError&) {
+                                ok = xs.capture_element_view("peaks", arr.raw_ptr, arr.raw_len, arr.text);
+                            } catch (const StreamIOError&) {
                                 throw;
                             } catch (const std::exception& e) {
                                 if (acq_ptr && !acq_ptr->frozen) throw AcqMetadataError(e.what());
@@ -4208,16 +4193,48 @@ static std::unique_ptr<DecodedFile> read_file_core(
                             }
                             tag_stack.pop_back();
                         }
-                        if (arr_valid && !decode_aborted && !mzxml_stack.empty()) {
+                        bool empty_txt = true;
+                        const char* ad = arr.data();
+                        size_t as = arr.size();
+                        for (size_t ci = 0; ci < as; ++ci) {
+                            if (!std::isspace(static_cast<unsigned char>(ad[ci]))) { empty_txt = false; break; }
+                        }
+                        if (!decode_aborted && !mzxml_stack.empty() && mzxml_stack.back().peaks_count == 0 && empty_txt) {
                             mzxml_stack.back().emitted = true;
-                            enqueue_mzxml(mzxml_stack.back(), true, &arr);
+                            enqueue_mzxml(mzxml_stack.back(), false, nullptr);
+                        } else {
+                            bool arr_valid = true;
+                            try {
+                                std::string_view ct = has_attr(attrs, "compressionType") ? get_attr(attrs, "compressionType") : "none";
+                                if (ct == "none") arr.comp = 0;
+                                else if (ct == "zlib") arr.comp = 1;
+                                else throw std::runtime_error("Unsupported mzXML compression: " + std::string(ct));
+                                std::string_view bo = has_attr(attrs, "byteOrder") ? get_attr(attrs, "byteOrder") : "network";
+                                if (bo == "little") arr.big_endian = false;
+                                else if (bo == "network" || bo == "big") arr.big_endian = true;
+                                else throw std::runtime_error("Unsupported mzXML byteOrder: " + std::string(bo));
+                                std::string_view pr = get_attr(attrs, "precision");
+                                if (pr == "32") arr.bits = 32;
+                                else if (pr == "64") arr.bits = 64;
+                                else throw std::runtime_error("Unsupported mzXML precision: " + std::string(pr));
+                                std::string_view po = has_attr(attrs, "pairOrder") ? get_attr(attrs, "pairOrder")
+                                                    : (has_attr(attrs, "contentType") ? get_attr(attrs, "contentType") : "m/z-int");
+                                if (po != "m/z-int" && po != "m/z-intensity")
+                                    throw std::runtime_error("Unsupported mzXML peak ordering: " + std::string(po));
+                            } catch (const std::exception& e) {
+                                handle_read_error(e.what(), is_lv2);
+                                arr_valid = false;
+                            }
+                            if (arr_valid && !decode_aborted && !mzxml_stack.empty()) {
+                                mzxml_stack.back().emitted = true;
+                                enqueue_mzxml(mzxml_stack.back(), true, &arr);
+                            }
                         }
                     }
                 } else if (!decode_aborted) {
                     if (tag == "dataProcessing" && has_attr(attrs, "centroided")) {
-                        std::string_view c = get_attr(attrs, "centroided");
-                        if (c == "1" || c == "true") file_mode = 1;
-                        else if (c == "0" || c == "false") file_mode = 0;
+                        has_file_mode_raw = true;
+                        file_mode_raw = unescape_xml(get_attr(attrs, "centroided"));
                     } else if (tag == "scan") {
                         MzXmlScanState st;
                         st.spec_idx = spec_counter++;
@@ -4414,7 +4431,7 @@ ReadAndInspectResult read_and_inspect_cpp(
         out.file.reset();
         try {
             out.file = read_file_cpp(path, ropts);
-        } catch (const StreamEOFError&) {
+        } catch (const StreamIOError&) {
             throw;
         } catch (const std::exception& e) {
             out.read_error = e.what();

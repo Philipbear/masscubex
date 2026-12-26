@@ -28,9 +28,11 @@ Upstream = "https://github.com/huaxuyu/masscube"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+namespaces = true
 
 [tool.setuptools.package-data]
-masscubex = ["py.typed", "_native/*.hpp", "_native/*.cpp"]
+masscubex = ["py.typed"]
+"masscubex._native_src" = ["*.hpp", "*.cpp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

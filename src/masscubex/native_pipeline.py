@@ -24,13 +24,23 @@ _NATIVE_UNSET = object()
 _native_ext_cache = _NATIVE_UNSET
 
 
+def _is_valid_native_ext(ext) -> bool:
+    """Reject PEP 420 namespace packages or partial stubs lacking compiled entry points."""
+    return (
+        ext is not None
+        and callable(getattr(ext, "inspect_acquisition", None))
+        and callable(getattr(ext, "read_and_inspect", None))
+        and callable(getattr(ext, "extract_and_process", None))
+    )
+
+
 def _get_native():
     global _native_ext_cache
     if _native_ext_cache is _NATIVE_UNSET:
         try:
             from . import _native as ext
 
-            _native_ext_cache = ext
+            _native_ext_cache = ext if _is_valid_native_ext(ext) else None
         except ImportError:
             _native_ext_cache = None
     return _native_ext_cache

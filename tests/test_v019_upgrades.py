@@ -1,7 +1,9 @@
 """Comprehensive unit, regression & C++/Python parity tests for MassCubeX v0.19.0."""
 
+import gzip
 import json
 from pathlib import Path
+import types
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -563,3 +565,162 @@ def test_fused_read_and_inspect_error_precedence_and_thread_determinism(tmp_path
     monkeypatch.setenv("MASSCUBEX_DECODE_THREADS", "4")
     process_file(src_det, tmp_path / "t4.parquet", config=Config(auto_tune=False), overwrite=True)
     assert pq.read_table(tmp_path / "t1.parquet").to_pylist() == pq.read_table(tmp_path / "t4.parquet").to_pylist()
+
+
+def test_native_loader_rejects_namespace_package_stub():
+    from masscubex.native_pipeline import _is_valid_native_ext
+
+    # A PEP 420 namespace package or partial stub lacks compiled C-API entry points.
+    assert not _is_valid_native_ext(None)
+    assert not _is_valid_native_ext(types.ModuleType("masscubex._native"))
+    assert not _is_valid_native_ext(types.SimpleNamespace(inspect_acquisition=lambda p: None))
+
+
+@pytest.mark.skipif(not native_available(), reason="Native C++17 extension not built")
+def test_native_vs_python_audit_regressions(tmp_path, monkeypatch):
+    # (1) group_ions=False + associate_ms2=True must keep MS1 traces for instantaneous MAP scoring
+    spectra_ms2 = []
+    sid = 1
+    for s in range(30):
+        rt = float(s * 2.0)
+        ya = 10000.0 * np.exp(-0.5 * ((rt - 20.0) / 4.5) ** 2)
+        yb = 3000.0 * np.exp(-0.5 * ((rt - 32.0) / 3.0) ** 2)
+        mzs, ys = [150.0, 450.0], [10.0, 10.0]
+        if ya > 50.0:
+            mzs.append(300.100)
+            ys.append(ya)
+        if yb > 50.0:
+            mzs.append(300.102)
+            ys.append(yb)
+        ord_ = np.argsort(mzs)
+        spectra_ms2.append(mzml_spectrum(sid, rt, np.array(mzs)[ord_], np.array(ys)[ord_]))
+        sid += 1
+        if s == 15:
+            spectra_ms2.append(
+                mzml_spectrum(
+                    sid, 30.0, [100.0], [500.0], level=2, precursor=precursor_mzml(300.101, width=1.0)
+                )
+            )
+            sid += 1
+    src_ms2 = write_mzml(tmp_path / "nogroup_ms2.mzML", spectra_ms2)
+    cfg_ms2 = Config(
+        auto_tune=False, group_ions=False, associate_ms2=True, mz_tolerance_da=0.001, ms2_mz_tolerance_da=0.05
+    )
+    rows_ms2, _ = _run_parity(src_ms2, tmp_path / "nogroup", cfg_ms2, monkeypatch=monkeypatch)
+    hit_b = [r for r in rows_ms2 if abs(r["mz"] - 300.102) < 0.0005]
+    assert len(hit_b) == 1 and hit_b[0]["best_ms2_scan_number"] == 17
+
+    # (2) Mixed >256 unlabelled-profile scans followed by explicit-profile scans in MS1-only mzML
+    g0, v0 = _make_profile_peak(200.1, 5000.0)
+    mzs0, ys0 = [], []
+    for c in [200.1, 250.1, 300.1, 350.1, 400.1]:
+        g, v = _make_profile_peak(c, 5000.0)
+        mzs0.append(g)
+        ys0.append(v)
+    m0, y0 = np.concatenate(mzs0), np.concatenate(ys0)
+    spectra_mix = []
+    for s in range(260):
+        rt = float(s * 2.0)
+        sp = mzml_spectrum(s + 1, rt, m0 if s < 5 else g0, y0 if s < 5 else v0 * 0.1, mode="profile")
+        spectra_mix.append(sp.replace('accession="MS:1000128"', 'accession="MS:9999999"'))
+    for s in range(260, 275):
+        rt = float(s * 2.0)
+        amp = 9000.0 * np.exp(-0.5 * ((rt - 534.0) / 4.0) ** 2)
+        g, v = _make_profile_peak(520.2, max(100.0, amp))
+        spectra_mix.append(mzml_spectrum(s + 1, rt, g, v, mode="profile"))
+    fc = (
+        '<fileDescription><fileContent>'
+        '<cvParam cvRef="MS" accession="MS:1000579" name="MS1 spectrum" value=""/>'
+        '</fileContent></fileDescription>'
+    )
+    src_mix = tmp_path / "mixed_prof_260.mzML"
+    src_mix.write_text(
+        '<mzML xmlns="http://psi.hupo.org/ms/mzml">'
+        + fc
+        + "<run><spectrumList>"
+        + "".join(spectra_mix)
+        + "</spectrumList></run></mzML>"
+    )
+    rows_mix, _ = _run_parity(
+        src_mix, tmp_path / "mix", Config(auto_tune=False, associate_ms2=False), monkeypatch=monkeypatch
+    )
+    assert any(abs(r["mz"] - 520.2) < 0.05 for r in rows_mix)
+
+    # (3) mzXML empty <peaks/> without precision attribute when peaksCount="0"
+    src_empty_pk = tmp_path / "empty_peaks.mzXML"
+    src_empty_pk.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<mzXML xmlns="http://sashimi.sourceforge.net/schema_revision/mzXML_3.2">'
+        '<msRun scanCount="6">'
+        + "".join(
+            mzxml_scan(i + 1, float(i * 2), [200.1], [1000.0], level=1, polarity="+", precision=32)
+            for i in range(5)
+        )
+        + '<scan num="6" msLevel="1" peaksCount="0" polarity="+" centroided="1" retentionTime="PT10S"><peaks/></scan>'
+        + "</msRun></mzXML>"
+    )
+    rows_ep, _ = _run_parity(src_empty_pk, tmp_path / "ep", Config(auto_tune=False), monkeypatch=monkeypatch)
+    assert len(rows_ep) == 1
+
+    # (4) mzXML invalid <dataProcessing centroided="bogus"/> rejected by both engines
+    src_bad_dp = tmp_path / "bad_dp.mzXML"
+    src_bad_dp.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<mzXML xmlns="http://sashimi.sourceforge.net/schema_revision/mzXML_3.2">'
+        '<msRun scanCount="1"><dataProcessing centroided="bogus"/>'
+        '<scan num="1" msLevel="1" peaksCount="1" polarity="+" retentionTime="PT1S">'
+        f'<peaks precision="64" byteOrder="network" pairOrder="m/z-int">{encode([200.1, 1000.0], 64, compress=False, endian=">")}</peaks>'
+        "</scan></msRun></mzXML>"
+    )
+    with pytest.raises(ValueError, match="Invalid centroided value"):
+        process_file(src_bad_dp, tmp_path / "bad_dp_nat.parquet", config=Config(auto_tune=False))
+
+    # (5) Large peak_area >= 5e13 (x * 1e4 > 2^53) half-even rounding parity
+    src_huge = write_mzml(
+        tmp_path / "huge_area.mzML",
+        [
+            mzml_spectrum(i + 1, float(i * 2), [250.1], [5e12 * np.exp(-0.5 * ((i - 10) / 3.0) ** 2) + 1e11])
+            for i in range(20)
+        ],
+    )
+    _run_parity(
+        src_huge,
+        tmp_path / "huge",
+        Config(auto_tune=False, include_peak_area=True, associate_ms2=False, group_ions=False),
+        monkeypatch=monkeypatch,
+    )
+
+    # (6) 4-byte UTF-8 XML entity (&#x1F600;) in native_id + trailing non-gzip garbage BadGzipFile
+    sp_u = [mzml_spectrum(i + 1, float(i * 2), [200.1], [1000.0]) for i in range(6)]
+    sp_u.append(
+        mzml_spectrum(
+            7, 4.1, [100.0], [500.0], level=2, precursor=precursor_mzml(200.1, width=1.0)
+        ).replace('id="scan=7"', 'id="ms2 &#x1F600;"')
+    )
+    src_u = write_mzml(tmp_path / "utf8_ent.mzML", sp_u)
+    _, meta_u = _run_parity(src_u, tmp_path / "utf8", Config(auto_tune=False), monkeypatch=monkeypatch)
+    assert meta_u["best_ms2_identifier_fallbacks"][0]["native_id"] == "ms2 \U0001f600"
+
+    src_gz = write_mzml(
+        tmp_path / "good_gz.mzML.gz",
+        [mzml_spectrum(i + 1, float(i * 2), [200.1], [1000.0]) for i in range(6)],
+    )
+    src_garb = tmp_path / "trailing_garbage.mzML.gz"
+    src_garb.write_bytes(src_gz.read_bytes() + b"NOT_GZIP_GARBAGE")
+    with pytest.raises(gzip.BadGzipFile):
+        process_file(src_garb, tmp_path / "garb.parquet", config=Config(auto_tune=False))
+
+    # (7) Constant nominal m/z multi-peak traces + long 300-scan area pairwise summation parity
+    sp_nom = []
+    for s in range(300):
+        rt = float(s * 0.5)
+        y1 = 1e6 * np.exp(-0.5 * ((rt - 40.0) / 8.0) ** 2)
+        y2 = 2e6 * np.exp(-0.5 * ((rt - 100.0) / 8.0) ** 2)
+        sp_nom.append(mzml_spectrum(s + 1, rt, [129.0], [max(50.0, y1 + y2)]))
+    src_nom = write_mzml(tmp_path / "nominal.mzML", sp_nom)
+    _run_parity(
+        src_nom,
+        tmp_path / "nom",
+        Config(auto_tune=False, include_peak_area=True, associate_ms2=False, group_ions=False),
+        monkeypatch=monkeypatch,
+    )

@@ -163,16 +163,52 @@ static mcx::AdductRuleCpp parse_adduct_tuple(PyObject* tup) {
     return r;
 }
 
+static void set_stream_error(const std::string& err, int err_kind) {
+    if (err_kind == 1) {
+        PyErr_SetString(PyExc_EOFError, err.c_str());
+        return;
+    }
+    if (err_kind == 2) {
+        PyObject* gzip_mod = PyImport_ImportModule("gzip");
+        if (gzip_mod) {
+            PyObject* exc_cls = PyObject_GetAttrString(gzip_mod, "BadGzipFile");
+            Py_DECREF(gzip_mod);
+            if (exc_cls) {
+                PyErr_SetString(exc_cls, err.c_str());
+                Py_DECREF(exc_cls);
+                return;
+            }
+        }
+        PyErr_Clear();
+        PyErr_SetString(PyExc_OSError, err.c_str());
+        return;
+    }
+    PyErr_SetString(PyExc_ValueError, err.c_str());
+}
+
 static inline double round_half_even_exact(double x, int digits) {
     static constexpr double SCALES[7] = {1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0};
-    if (!std::isfinite(x) || std::abs(x) >= 1e14 || digits < 0 || digits > 6) return x;
+    // Keep x * sc strictly below 2^52 (4.5e15) on the nearbyint fast path so scaling never loses mantissa bits.
+    static constexpr double SAFE_LIMITS[7] = {4.5e15, 4.5e14, 4.5e13, 4.5e12, 4.5e11, 4.5e10, 4.5e9};
+    if (!std::isfinite(x) || std::abs(x) >= 9.007199254740992e15 || digits < 0 || digits > 6) return x;
     double sc = SCALES[digits];
-    double scaled = x * sc;
-    double frac = std::abs(scaled - std::floor(scaled) - 0.5);
-    if (frac > 1e-6) {
-        double out = std::nearbyint(scaled) / sc;
+    if (std::abs(x) < SAFE_LIMITS[digits]) {
+        double scaled = x * sc;
+        double frac = std::abs(scaled - std::floor(scaled) - 0.5);
+        if (frac > 1e-6) {
+            double out = std::nearbyint(scaled) / sc;
+            return (out == 0.0) ? 0.0 : out;
+        }
+    }
+    // Locale-independent exact CPython dtoa half-even rounding (GIL held).
+    char* s = PyOS_double_to_string(x, 'f', digits, 0, nullptr);
+    if (s) {
+        double out = PyOS_string_to_double(s, nullptr, nullptr);
+        PyMem_Free(s);
+        if (PyErr_Occurred()) PyErr_Clear();
         return (out == 0.0) ? 0.0 : out;
     }
+    if (PyErr_Occurred()) PyErr_Clear();
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%.*f", digits, x);
     double out = std::strtod(buf, nullptr);
@@ -297,20 +333,23 @@ static PyObject* py_inspect_acquisition(PyObject*, PyObject* args) {
 
     mcx::AcquisitionResult res;
     std::string err;
-    bool is_eof_err = false;
+    int err_kind = 0;
     Py_BEGIN_ALLOW_THREADS
     try {
         res = mcx::inspect_acquisition_cpp(path);
+    } catch (const mcx::StreamBadGzipError& e) {
+        err = e.what();
+        err_kind = 2;
     } catch (const mcx::StreamEOFError& e) {
         err = e.what();
-        is_eof_err = true;
+        err_kind = 1;
     } catch (const std::exception& e) {
         err = e.what();
     }
     Py_END_ALLOW_THREADS
 
     if (!err.empty()) {
-        PyErr_SetString(is_eof_err ? PyExc_EOFError : PyExc_ValueError, err.c_str());
+        set_stream_error(err, err_kind);
         return nullptr;
     }
     if (res.fallback_python) {
@@ -335,20 +374,23 @@ static PyObject* py_read_file(PyObject*, PyObject* args) {
 
     std::unique_ptr<mcx::DecodedFile> df;
     std::string err;
-    bool is_eof_err = false;
+    int err_kind = 0;
     Py_BEGIN_ALLOW_THREADS
     try {
         df = mcx::read_file_cpp(path, opts);
+    } catch (const mcx::StreamBadGzipError& e) {
+        err = e.what();
+        err_kind = 2;
     } catch (const mcx::StreamEOFError& e) {
         err = e.what();
-        is_eof_err = true;
+        err_kind = 1;
     } catch (const std::exception& e) {
         err = e.what();
     }
     Py_END_ALLOW_THREADS
 
     if (!err.empty()) {
-        PyErr_SetString(is_eof_err ? PyExc_EOFError : PyExc_ValueError, err.c_str());
+        set_stream_error(err, err_kind);
         return nullptr;
     }
     if (!df || df->fallback_python) {
@@ -373,13 +415,16 @@ static PyObject* py_read_and_inspect(PyObject*, PyObject* args) {
 
     mcx::ReadAndInspectResult r;
     std::string err;
-    bool is_eof_err = false;
+    int err_kind = 0;
     Py_BEGIN_ALLOW_THREADS
     try {
         r = mcx::read_and_inspect_cpp(path, opts, dia_policy);
+    } catch (const mcx::StreamBadGzipError& e) {
+        err = e.what();
+        err_kind = 2;
     } catch (const mcx::StreamEOFError& e) {
         err = e.what();
-        is_eof_err = true;
+        err_kind = 1;
     } catch (const mcx::AcqMetadataError& e) {
         err = e.what();
     } catch (const std::exception& e) {
@@ -388,7 +433,7 @@ static PyObject* py_read_and_inspect(PyObject*, PyObject* args) {
     Py_END_ALLOW_THREADS
 
     if (!err.empty()) {
-        PyErr_SetString(is_eof_err ? PyExc_EOFError : PyExc_ValueError, err.c_str());
+        set_stream_error(err, err_kind);
         return nullptr;
     }
     if (r.fallback_python) {
@@ -689,8 +734,8 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
         auto t0 = std::chrono::steady_clock::now();
         state = mcx::extract_features_cpp(
             *df, cfg_by_pol, default_cfg,
-            opts.group_ions,    // keep_post_ms1
-            opts.group_ions,    // keep_traces (matches Python summary.py!)
+            opts.group_ions,                         // keep_post_ms1
+            opts.group_ions || opts.associate_ms2,   // keep_traces (matches Python summary.py!)
             do_eic_bleed,
             n_threads
         );
@@ -730,6 +775,18 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
             PyErr_Format(PyExc_ValueError,
                          "Non-finite feature value (numerical overflow) in feature %zu", i + 1);
             return nullptr;
+        }
+        if (opts.include_ion_relations && i < state->relations.size()) {
+            for (const auto& r : state->relations[i]) {
+                if (!std::isfinite(r.mass_error_ppm) ||
+                    (r.has_correlation && !std::isfinite(r.correlation)) ||
+                    (r.has_neutral_mass && !std::isfinite(r.neutral_mass)) ||
+                    (r.kind == 3 && (!std::isfinite(r.fragment_mz) || !std::isfinite(r.fragment_rel_int)))) {
+                    PyErr_Format(PyExc_ValueError,
+                                 "Non-finite ion evidence in feature %zu", i + 1);
+                    return nullptr;
+                }
+            }
         }
     }
 
@@ -976,8 +1033,10 @@ static PyObject* py_extract_and_process(PyObject*, PyObject* args) {
                     r_str("relation", "in_source_fragment");
                     r_i64("parent_feature_id", r.parent_id);
                     r_i64("fragment_feature_id", r.fragment_id);
-                    r_str("parent_ion", r.parent_ion);
-                    r_str("fragment_ion", r.fragment_ion);
+                    if (r.parent_ion.empty()) PyDict_SetItemString(rd, "parent_ion", Py_None);
+                    else r_str("parent_ion", r.parent_ion);
+                    if (r.fragment_ion.empty()) PyDict_SetItemString(rd, "fragment_ion", Py_None);
+                    else r_str("fragment_ion", r.fragment_ion);
                     r_str("role", r.role_is_parent ? "parent" : "fragment");
                     PyDict_SetItemString(rd, "ms2_supported", r.ms2_supported ? Py_True : Py_False);
                     if (r.has_ev_ms2_scan_number) r_i64("evidence_ms2_scan_number", r.ev_ms2_scan_number);

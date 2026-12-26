@@ -314,29 +314,74 @@ inline bool has_continuity_core_f64(const double* y, size_t n, int min_scans) {
     return false;
 }
 
+// Pairwise summation matching NumPy's pairwise_sum_DOUBLE (PW_BLOCKSIZE=128, 8-way base).
+inline double pairwise_sum_f64(const double* a, size_t n) {
+    if (n < 8) {
+        double res = 0.0;
+        for (size_t i = 0; i < n; ++i) res += a[i];
+        return res;
+    }
+    if (n <= 128) {
+        double r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+        double r4 = a[4], r5 = a[5], r6 = a[6], r7 = a[7];
+        size_t i = 8;
+        for (; i + 7 < n; i += 8) {
+            r0 += a[i];     r1 += a[i + 1]; r2 += a[i + 2]; r3 += a[i + 3];
+            r4 += a[i + 4]; r5 += a[i + 5]; r6 += a[i + 6]; r7 += a[i + 7];
+        }
+        double res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7));
+        for (; i < n; ++i) res += a[i];
+        return res;
+    }
+    size_t n2 = (n / 2) - ((n / 2) % 8);
+    return pairwise_sum_f64(a, n2) + pairwise_sum_f64(a + n2, n - n2);
+}
+
 inline double weighted_central_mz_f64(const double* mz, const double* y, size_t n, size_t apex) {
     double h = y[apex];
     if (h <= 0.0 || !std::isfinite(h)) return mz[apex];
     double half = 0.5 * h;
-    double wsum = 0.0, mzsum = 0.0;
+    double stack_w[256], stack_mw[256];
+    std::vector<double> heap_w, heap_mw;
+    double* wbuf = stack_w;
+    double* mwbuf = stack_mw;
+    if (n > 256) {
+        heap_w.resize(n);
+        heap_mw.resize(n);
+        wbuf = heap_w.data();
+        mwbuf = heap_mw.data();
+    }
+    size_t cnt = 0;
     for (size_t i = 0; i < n; ++i) {
         if (y[i] >= half) {
             double w = y[i] / h;
-            wsum += w;
-            mzsum += mz[i] * w;
+            wbuf[cnt] = w;
+            mwbuf[cnt] = mz[i] * w;
+            ++cnt;
         }
     }
-    if (wsum > 0.0 && std::isfinite(wsum)) return mzsum / wsum;
+    if (cnt == 0) return mz[apex];
+    double wsum = pairwise_sum_f64(wbuf, cnt);
+    if (wsum > 0.0 && std::isfinite(wsum)) {
+        return pairwise_sum_f64(mwbuf, cnt) / wsum;
+    }
     return mz[apex];
 }
 
 inline double integrated_area_seconds_f64(const double* t, const double* y, size_t n) {
     if (n < 2) return 0.0;
-    double total = 0.0;
-    for (size_t i = 1; i < n; ++i) {
-        total += (t[i] - t[i - 1]) * (y[i] + y[i - 1]) * 0.5;
+    size_t m = n - 1;
+    double stack_terms[256];
+    std::vector<double> heap_terms;
+    double* terms = stack_terms;
+    if (m > 256) {
+        heap_terms.resize(m);
+        terms = heap_terms.data();
     }
-    return total;
+    for (size_t i = 0; i < m; ++i) {
+        terms[i] = (t[i + 1] - t[i]) * (y[i + 1] + y[i]) * 0.5;
+    }
+    return pairwise_sum_f64(terms, m);
 }
 
 inline double pearson_pos_f64(const double* x, const double* y, size_t n, int& out_n_pos) {
