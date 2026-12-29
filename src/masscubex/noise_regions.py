@@ -197,8 +197,12 @@ def _scan_is_dense(mz, intensity, width):
         span = width
     pts_per_100da = total_pos * (100.0 / span)
     med_bin_100da = float(np.median(counts[:n_bins])) * (100.0 / width)
-    if (pts_per_100da >= 350.0) or (med_bin_100da >= 300.0):
+    if (pts_per_100da >= 1500.0) or (med_bin_100da >= 1500.0):
         return True
+    if (pts_per_100da >= 350.0) or (med_bin_100da >= 300.0):
+        if n_uall > 0 and float(np.median(ualls[:n_uall])) <= 0.85:
+            return True
+        return False
     if ((pts_per_100da >= 80.0) or (med_bin_100da >= 80.0)) and n_uall > 0:
         med_uall = float(np.median(ualls[:n_uall]))
         if med_uall <= 0.60:
@@ -461,15 +465,12 @@ def eic_bleed_flags(points, starts, stops, scan_rts, feat_mz, feat_r0, feat_r1, 
                 if f_med_all > 0.0 and h < 3.0 * f_med_all:
                     is_bleed[k] = True
                     continue
-                l_occ = (
-                    p_left / n_left
-                    if n_left >= 5
-                    else (p_right / n_right if n_right >= 5 else 0.0)
-                )
-                r_occ = p_right / n_right if n_right >= 5 else l_occ
-                if min(l_occ, r_occ) >= 0.35 and h < 3.0 * sub[p // 2]:
-                    is_bleed[k] = True
-                    continue
+                if n_left >= 5 and n_right >= 5:
+                    l_occ = p_left / n_left
+                    r_occ = p_right / n_right
+                    if min(l_occ, r_occ) >= 0.35 and h < 3.0 * sub[p // 2]:
+                        is_bleed[k] = True
+                        continue
         # Global outside-peak persistent/intermittent bleed check (bounded <= 400 scans).
         step = max(1, n_scans // 400)
         gp = 0

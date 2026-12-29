@@ -413,11 +413,9 @@ def _derive_mass_regions(peaks, selected, ms2, config, polarity, mass_range, upd
         info["regional_representatives"] = [asdict(p) for p in union]
     if info["status"] == "tuned":
         updates["group_mz_tolerance_ppm"] = updates["mz_tolerance_ppm"]
-        updates["group_mz_tolerance_da"] = max(0.002, updates["mz_tolerance_da"])
-        updates["group_eic_mz_tolerance_da"] = max(
-            0.002,
-            max([updates["mz_tolerance_da"]] + [m.mz_tolerance_da for m in models]),
-        )
+        max_region_da = max([updates["mz_tolerance_da"]] + [m.mz_tolerance_da for m in models])
+        updates["group_mz_tolerance_da"] = max(0.002, max_region_da)
+        updates["group_eic_mz_tolerance_da"] = max(0.002, max_region_da)
     info["regions"] = records
     info["regional_layout"] = (
         "equal_width" if config.tuning_mz_regions is not None else "fixed_breaks"

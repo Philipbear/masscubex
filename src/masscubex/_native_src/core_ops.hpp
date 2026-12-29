@@ -126,6 +126,7 @@ struct DiscardedSpanCpp {
     double rt_start;
     double rt_end;
     int8_t polarity;
+    uint8_t is_bleed = 0;  // 0=poor_shape (peak_shape_guard), 1=persistent_bleed (eic_bleed)
 };
 
 // Struct-of-arrays FeatureTable kept in native memory across extraction -> MS2 -> grouping -> Parquet!
@@ -153,8 +154,8 @@ struct FeatureRecCpp {
     double gaussian_similarity = 0.0;
     bool has_gsim = true;
     uint8_t feature_origin = 0;   // 0=ms1_detected, 1=ms2_seeded
-    uint8_t ms1_quant_status = 0; // 0=detected, 1=gap_filled, 2=no_ms1_signal, 3=no_local_ms1_signal, 4=no_local_peak, 5=imputed_noise, 6=sampling_limit, 7=ambiguous_polarity, 8=no_ms1_scans
-    uint8_t gapfill_status = 0;   // 0=None, 1=peak_bounds, 2=single_observation, 3=fixed_window, 4=no_ms1_signal, 5=no_local_ms1_signal, 6=no_local_peak, 7=sampling_limit
+    uint8_t ms1_quant_status = 0; // 0=detected, 1=gap_filled, 2=no_ms1_signal, 3=no_local_ms1_signal, 4=no_local_peak, 5=imputed_noise, 6=sampling_limit, 7=ambiguous_polarity, 8=no_ms1_scans, 9=poor_ms1_peak, 10=persistent_bleed
+    uint8_t gapfill_status = 0;   // 0=None, 1=peak_bounds, 2=single_observation, 3=fixed_window, 4=no_ms1_signal, 5=no_local_ms1_signal, 6=no_local_peak, 7=sampling_limit, 8=ambiguous_polarity, 9=no_ms1_scans, 10=persistent_bleed
     double seed_precursor_mz = 0.0;
     double seed_rt_seconds = 0.0;
     bool has_seed = false;
@@ -170,6 +171,8 @@ struct FeatureRecCpp {
     int32_t best_ms2_peak_count = -1;
     double best_ms2_fragment_intensity = 0.0;
     bool has_best_ms2_fragment_intensity = false;
+    double best_ms2_precursor_purity = 0.0;
+    bool has_best_ms2_precursor_purity = false;
     double best_ms2_precursor_intensity = 0.0;
     bool has_best_ms2_precursor_intensity = false;
     int32_t best_ms2_record_idx = -1;

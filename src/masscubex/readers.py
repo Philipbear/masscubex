@@ -77,6 +77,9 @@ class MS2Scan:
     precursor_charge: int | None = None
     precursor_ref: str | None = None
     isolation_width: float | None = None
+    isolation_target_mz: float | None = None
+    isolation_lower_offset: float | None = None
+    isolation_upper_offset: float | None = None
     precursor_count: int = 0
     precursor_mz_source: str = "missing"
     centroided: bool | None = None
@@ -84,7 +87,10 @@ class MS2Scan:
     intensity: np.ndarray | None = None
     intensity_source: str = "unavailable"
     fragment_intensity: float | None = None
+    clean_fragment_intensity: float | None = None
     peak_count: int | None = None
+    informative_peak_count: int | None = None
+    precursor_purity: float | None = None
     polarity_source: str = "metadata"
     _intensity_polarity: str | None = None
 
@@ -186,14 +192,24 @@ def _arrays(mz, intensity, *, profile=False):
         return mz, intensity
     if not np.all(np.isfinite(mz)) or not np.all(np.isfinite(intensity)):
         raise ValueError("Non-finite m/z or intensity")
-    if np.any(mz <= 0) or (not profile and np.any(intensity < 0)):
+    # Exact (mz == 0.0, intensity == 0.0) entries are dummy empty-scan placeholders
+    # emitted by some vendor/ProteoWizard converters (e.g. Agilent Q-TOF empty MS2).
+    if (
+        np.any(mz < 0)
+        or np.any((mz == 0) & (intensity != 0))
+        or (not profile and np.any(intensity < 0))
+    ):
         raise ValueError("m/z must be positive and intensity must be nonnegative")
     if profile:
         # Baseline-corrected profile exports can contain negative samples.
         intensity = np.maximum(intensity, 0)
-    positive = intensity > 0
-    if not profile and not positive.all():
-        mz, intensity = mz[positive], intensity[positive]
+        if np.any(mz == 0):
+            keep = mz > 0
+            mz, intensity = mz[keep], intensity[keep]
+    else:
+        positive = intensity > 0
+        if not positive.all():
+            mz, intensity = mz[positive], intensity[positive]
     if np.any(mz[1:] < mz[:-1]):
         order = np.argsort(mz, kind="stable")
         mz, intensity = mz[order], intensity[order]
@@ -1095,6 +1111,14 @@ def _mzml_ms2(
         upper = _optional_number(
             window.get("MS:1000829", {}).get("value"), allow_sentinel_negative=True
         )
+        target_iso = _optional_number(
+            window.get("MS:1000827", {}).get("value"),
+            positive=True,
+            allow_sentinel_negative=True,
+        )
+        result.isolation_target_mz = target_iso
+        result.isolation_lower_offset = lower
+        result.isolation_upper_offset = upper
         if lower is not None and upper is not None:
             result.isolation_width = lower + upper
         ions = _params(selected[0][1], groups) if selected else {}
@@ -1105,11 +1129,7 @@ def _mzml_ms2(
             "selected_ion" if result.precursor_mz is not None else "missing"
         )
         if result.precursor_mz is None and result.isolation_width is not None:
-            result.precursor_mz = _optional_number(
-                window.get("MS:1000827", {}).get("value"),
-                positive=True,
-                allow_sentinel_negative=True,
-            )
+            result.precursor_mz = target_iso
             if result.precursor_mz is not None:
                 result.precursor_mz_source = "isolation_target"
         result.precursor_intensity = _optional_number(
@@ -1586,9 +1606,18 @@ def iter_scans(
                     infer_ms1_representation,
                 )
             )
+            last_ms1_rt: dict[str, float] = {}
             for scan in scans:
                 if scan.rt is not None and (not math.isfinite(scan.rt) or scan.rt < 0):
                     raise ValueError(f"Invalid retention time in scan {scan.native_id}")
+                if not isinstance(scan, MS2Scan):
+                    # Drop empty zero-RT MS1 placeholder scans emitted mid-run by some
+                    # vendor converters (e.g. Shimadzu LCMS-IT-TOF).
+                    prev_rt = last_ms1_rt.get(scan.polarity)
+                    if prev_rt is not None and scan.rt == 0.0 and scan.mz.size == 0:
+                        continue
+                    if scan.rt is not None:
+                        last_ms1_rt[scan.polarity] = scan.rt
                 yield scan
     except (ValueError, KeyError, etree.XMLSyntaxError, zlib.error) as error:
         raise ValueError(f"{path}: {error}") from error

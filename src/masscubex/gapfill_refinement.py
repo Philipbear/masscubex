@@ -90,6 +90,7 @@ def refine_measurement(feature, measurement, config):
         return
     samples = measurement.samples
     if not samples:
+        feature.gapfill_status = feature.ms1_quant_status
         return
     t = np.array([sample[0] for sample in samples])
     masses = np.concatenate([s[1] for s in samples])
@@ -188,7 +189,7 @@ def merge_refined(features, assignments, first, config, configs):
                     <= feature.rt_end_seconds + effective.ms2_rt_tolerance
                 ):
                     matches.append(j)
-        elif feature.gapfill_status not in {"peak_bounds", "fixed_window"}:
+        elif feature.gapfill_status not in {"fixed_window", "persistent_bleed"}:
             ms2_tol = mass_radius(feature.mz, effective, "ms2")
             left = bisect_left(fallback_index, (feature.mz - ms2_tol, -1))
             right = bisect_right(fallback_index, (feature.mz + ms2_tol, len(retained)))
@@ -207,9 +208,9 @@ def merge_refined(features, assignments, first, config, configs):
             mapping[old_index] = min(matches)
         else:
             mapping[old_index] = len(retained)
-            if feature.gapfill_status == "peak_bounds":
+            if feature.gapfill_status == "peak_bounds" and feature.polarity != "unknown":
                 insort(peak_index, (feature.mz, len(retained)))
-            elif feature.gapfill_status != "fixed_window":
+            elif feature.gapfill_status not in {"fixed_window", "persistent_bleed"}:
                 insort(fallback_index, (feature.mz, len(retained)))
             retained.append(feature)
     features[:] = retained

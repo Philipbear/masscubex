@@ -44,6 +44,21 @@ def reference_measurements(trace):
     if np.isnan(outer[0]):
         outer = crossing(times, intensity, int(np.argmax(intensity)), baseline + amplitude * 0.1)
     central = (intensity >= baseline + amplitude * 0.5) & (times >= half[0]) & (times <= half[1])
+    if np.isnan(half[0]) or np.isnan(outer[0]) or int(np.count_nonzero(central)) < 3:
+        # 1-ULP boundary divergence between SciPy and Numba gaussian_smooth:
+        # fall back to the already-validated Numba kernel measurements.
+        smooth = gaussian_smooth(intensity, 0.6)
+        apex = int(np.argmax(smooth))
+        amplitude = float(smooth[apex] - baseline)
+        half = crossing(times, smooth, apex, baseline + amplitude * 0.5)
+        outer = crossing(times, smooth, apex, baseline + amplitude * 0.1)
+        if np.isnan(outer[0]):
+            outer = crossing(
+                times, intensity, int(np.argmax(intensity)), baseline + amplitude * 0.1
+            )
+        central = (
+            (intensity >= baseline + amplitude * 0.5) & (times >= half[0]) & (times <= half[1])
+        )
     center = float(np.median(mz[central]))
     error = float(np.quantile(np.abs(mz[central] - center), 0.95))
     return RepresentativeValues(

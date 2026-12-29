@@ -965,10 +965,11 @@ def test_fast_local_tag_and_scan_cache_ms1_retention_on_ms2_overflow(tmp_path):
     assert src.stats["peak_bytes"] <= src.budget
 
 
-def test_discarded_ms1_bleed_span_is_not_resurrected_by_ms2_seeding(tmp_path):
-    # Sawtooth background bleed at m/z 529.46 across 25 scans is rejected by
-    # peak_shape_guard in MS1 and must NOT be resurrected by ms2_seeded!
-    # Meanwhile a genuine weak 1-peak small-molecule ion at m/z 300.10 IS kept.
+def test_discarded_ms1_poor_shape_span_retains_ms2_as_poor_ms1_peak(tmp_path):
+    # Sawtooth background at m/z 529.46 across 25 scans is rejected by peak_shape_guard
+    # in MS1 (not persistent column bleed); under Scheme 1 its non-empty MS2 triggers are
+    # retained for qualitative ID with ms1_quant_status="poor_ms1_peak", while a genuine
+    # weak small-molecule ion at m/z 300.10 gets ms1_quant_status="gap_filled".
     spectra = []
     idx = 1
     bleed_y = [5000.0 if i % 2 == 0 else 1500.0 for i in range(25)]
@@ -998,14 +999,20 @@ def test_discarded_ms1_bleed_span_is_not_resurrected_by_ms2_seeding(tmp_path):
     meta = json.loads(Path(str(out) + ".json").read_text())
     rows = list(iter_feature_rows(out))
     assert meta["discarded_ms1_noise_spans"] == 1
-    assert meta["ms2_unassigned_reasons"].get("discarded_ms1_noise") == 5
-    assert res.features == 1 and len(rows) == 1
-    assert rows[0]["feature_origin"] == "ms2_seeded"
-    assert rows[0]["mz"] == pytest.approx(300.10, abs=1e-4)
-    assert meta["ms2_assigned"] + meta["ms2_unassigned"] == meta["ms2_scans"] == 6
+    assert meta["ms2_assigned"] == 6 and meta["ms2_unassigned"] == 0
+    assert res.features == len(rows) and len(rows) >= 2
+    weak_rows = [r for r in rows if abs(r["mz"] - 300.10) < 1e-3]
+    poor_rows = [r for r in rows if abs(r["mz"] - 529.46) < 1e-3]
+    assert len(weak_rows) == 1
+    assert weak_rows[0]["feature_origin"] == "ms2_seeded"
+    assert weak_rows[0]["ms1_quant_status"] == "gap_filled"
+    assert len(poor_rows) >= 1
+    assert all(r["feature_origin"] == "ms2_seeded" for r in poor_rows)
+    assert all(r["ms1_quant_status"] == "poor_ms1_peak" for r in poor_rows)
+    assert sum(len(r["ms2_scan_numbers"] or []) for r in poor_rows) == 5
 
 
-def test_noisy_sawtooth_ms2_gapfill_pruned_while_clean_weak_peak_preserved(tmp_path):
+def test_noisy_sawtooth_ms2_gapfill_tagged_poor_while_clean_weak_peak_gapfilled(tmp_path):
     spectra = []
     idx = 1
     saw_y = [80.0 if i % 2 == 0 else 10.0 for i in range(15)]
@@ -1027,12 +1034,14 @@ def test_noisy_sawtooth_ms2_gapfill_pruned_while_clean_weak_peak_preserved(tmp_p
     res = process_file(src, out, config=Config(auto_tune=False, noise_mode="none", min_intensity=200.0))
     meta = json.loads(Path(str(out) + ".json").read_text())
     rows = list(iter_feature_rows(out))
-    assert meta["ms2_unassigned_reasons"].get("noisy_ms1_gapfill") == 1
-    assert res.features == 1 and rows[0]["mz"] == pytest.approx(250.0, abs=1e-4)
-    assert meta["ms2_assigned"] == 1 and meta["ms2_unassigned"] == 1
+    assert res.features == 2 and len(rows) == 2
+    assert meta["ms2_assigned"] == 2 and meta["ms2_unassigned"] == 0
+    by_mz = {round(r["mz"]): r for r in rows}
+    assert by_mz[250]["ms1_quant_status"] == "gap_filled"
+    assert by_mz[400]["ms1_quant_status"] == "poor_ms1_peak"
 
 
-def test_dense_carpet_sub_noise_shot_noise_seed_pruned_while_clean_weak_peak_kept(tmp_path):
+def test_dense_carpet_sub_noise_shot_noise_seed_tagged_poor_while_clean_weak_peak_gapfilled(tmp_path):
     rng = np.random.default_rng(777)
     spectra = []
     idx = 1
@@ -1069,9 +1078,12 @@ def test_dense_carpet_sub_noise_shot_noise_seed_pruned_while_clean_weak_peak_kep
     meta = json.loads(Path(str(out) + ".json").read_text())
     rows = list(iter_feature_rows(out))
     seeded = [r for r in rows if r["feature_origin"] == "ms2_seeded"]
-    assert meta["ms2_unassigned_reasons"].get("noise_floor_ms2_seed") == 1
-    assert len(seeded) == 1 and seeded[0]["mz"] == pytest.approx(350.5, abs=1e-4)
-    assert meta["ms2_assigned"] + meta["ms2_unassigned"] == meta["ms2_scans"] == 2
+    assert len(seeded) == 2
+    assert meta["ms2_assigned"] == 2 and meta["ms2_unassigned"] == 0
+    r250 = [r for r in seeded if abs(r["mz"] - 250.5) < 1e-3][0]
+    r350 = [r for r in seeded if abs(r["mz"] - 350.5) < 1e-3][0]
+    assert r250["ms1_quant_status"] == "poor_ms1_peak"
+    assert r350["ms1_quant_status"] == "gap_filled"
 
 
 # ---------------------------------------------------------------------------
@@ -1242,7 +1254,8 @@ def test_fixed_window_preserves_smooth_multi_isomer_and_prunes_dense_zero_ms1_ph
     )
     assert res.features == 1
 
-    # 2. Dense noise carpet zero-MS1 phantom trigger (scan_count==0) is pruned as noise_floor_ms2_seed.
+    # 2. Dense noise carpet zero-MS1 trigger (scan_count==0) is retained qualitatively
+    # under Scheme 1 and explicitly tagged ms1_quant_status="poor_ms1_peak".
     rng = np.random.default_rng(778)
     base_mz = np.linspace(100.0, 500.0, 1800)
     bg_mz = base_mz[np.abs(base_mz - 275.5) > 0.05]
@@ -1257,8 +1270,11 @@ def test_fixed_window_preserves_smooth_multi_isomer_and_prunes_dense_zero_ms1_ph
     out_d = tmp_path / "dense_zero.parquet"
     process_file(src_d, out_d, config=Config(auto_tune=False))
     meta_d = json.loads(Path(str(out_d) + ".json").read_text())
-    assert meta_d["ms2_seeded_features"] == 0
-    assert meta_d["ms2_unassigned_reasons"].get("noise_floor_ms2_seed") == 1
+    rows_d = list(iter_feature_rows(out_d))
+    seeded_d = [r for r in rows_d if r["feature_origin"] == "ms2_seeded"]
+    assert meta_d["ms2_seeded_features"] == 1
+    assert meta_d["ms2_assigned"] == 1 and meta_d["ms2_unassigned"] == 0
+    assert len(seeded_d) == 1 and seeded_d[0]["ms1_quant_status"] == "imputed_noise"
 
 
 def test_robust_noise_rejects_partial_range_dense_shot_noise_bin():

@@ -29,6 +29,8 @@ static const char* quant_status_str(uint8_t s) {
         case 6: return "sampling_limit";
         case 7: return "ambiguous_polarity";
         case 8: return "no_ms1_scans";
+        case 9: return "poor_ms1_peak";
+        case 10: return "persistent_bleed";
         default: return "detected";
     }
 }
@@ -71,8 +73,127 @@ static const char* ineligible_reason_cpp(const MS2RecordRec& rec, const Polarity
 }
 
 // ============================================================================
-// Step 1: MS2 metadata collection (matches MS2Collector.ms1_stream)
+// Step 1: MS2 metadata collection + bracketing MS1 PIF (matches MS2Collector.ms1_stream)
 // ============================================================================
+
+static void isolation_window_bounds_cpp(
+    const MS2RecordRec& rec, double target_tol, double& win_lo, double& win_hi
+) {
+    double pmz = rec.precursor_mz;
+    double iso_center = (std::isfinite(rec.isolation_target_mz) && rec.isolation_target_mz > 0.0)
+                            ? rec.isolation_target_mz
+                            : pmz;
+    double w_lo = (std::isfinite(rec.isolation_lower_offset) && rec.isolation_lower_offset > 0.0)
+                      ? rec.isolation_lower_offset
+                      : ((std::isfinite(rec.isolation_width) && rec.isolation_width > 0.0)
+                             ? 0.5 * rec.isolation_width
+                             : 0.5);
+    double w_hi = (std::isfinite(rec.isolation_upper_offset) && rec.isolation_upper_offset > 0.0)
+                      ? rec.isolation_upper_offset
+                      : ((std::isfinite(rec.isolation_width) && rec.isolation_width > 0.0)
+                             ? 0.5 * rec.isolation_width
+                             : 0.5);
+    if (std::abs(iso_center - pmz) > std::max(10.0, 2.0 * (w_lo + w_hi))) {
+        iso_center = pmz;
+    }
+    win_lo = iso_center - w_lo;
+    win_hi = iso_center + w_hi;
+}
+
+static void scan_pif_components_cpp(
+    const double* mz,
+    const double* intensity,
+    size_t n,
+    bool centroided,
+    double target_mz,
+    double win_lo,
+    double win_hi,
+    double target_tol,
+    int32_t precursor_charge,
+    bool has_charge,
+    double& out_i_target,
+    double& out_i_contam,
+    std::vector<std::pair<double, double>>& peaks_buf
+) {
+    out_i_target = 0.0;
+    out_i_contam = 0.0;
+    if (n == 0 || !mz || !intensity) return;
+    size_t left = static_cast<size_t>(std::lower_bound(mz, mz + n, win_lo) - mz);
+    size_t right = static_cast<size_t>(std::upper_bound(mz + left, mz + n, win_hi) - mz);
+    if (right <= left) return;
+
+    peaks_buf.clear();
+    if (centroided) {
+        for (size_t j = left; j < right; ++j) {
+            if (intensity[j] > 0.0) peaks_buf.emplace_back(mz[j], intensity[j]);
+        }
+    } else {
+        size_t i = std::max<size_t>(1, left);
+        size_t lim = std::min<size_t>(right, n - 1);
+        while (i < lim) {
+            if (intensity[i] <= intensity[i - 1]) {
+                ++i;
+                continue;
+            }
+            size_t r = i;
+            while (r + 1 < n && intensity[r + 1] == intensity[i]) ++r;
+            if (r < n - 1 && intensity[r] > intensity[r + 1]) {
+                size_t apex = (i + r) / 2;
+                double am = mz[apex];
+                double ay = intensity[apex];
+                if (am >= win_lo && am <= win_hi && ay > 0.0) {
+                    peaks_buf.emplace_back(am, ay);
+                }
+            }
+            i = r + 1;
+        }
+        if (peaks_buf.empty()) {
+            size_t best_j = left;
+            for (size_t j = left + 1; j < right; ++j) {
+                if (intensity[j] > intensity[best_j]) best_j = j;
+            }
+            if (intensity[best_j] > 0.0) peaks_buf.emplace_back(mz[best_j], intensity[best_j]);
+        } else if (peaks_buf.size() > 1) {
+            double pmax = 0.0;
+            for (const auto& pk : peaks_buf) {
+                if (pk.second > pmax) pmax = pk.second;
+            }
+            double floor_y = 0.01 * pmax;
+            size_t w = 0;
+            for (size_t k = 0; k < peaks_buf.size(); ++k) {
+                if (peaks_buf[k].second >= floor_y) peaks_buf[w++] = peaks_buf[k];
+            }
+            peaks_buf.resize(w);
+        }
+    }
+    if (peaks_buf.empty()) return;
+
+    double i_target = 0.0;
+    for (const auto& pk : peaks_buf) {
+        if (std::abs(pk.first - target_mz) <= target_tol) i_target += pk.second;
+    }
+
+    int64_t az64 = has_charge ? std::abs(static_cast<int64_t>(precursor_charge)) : 0;
+    int z = (az64 >= 1 && az64 <= 3) ? static_cast<int>(az64) : 1;
+    double iso_tol = std::max(target_tol, 0.015 / static_cast<double>(z));
+    double m1_step = C13_DELTA / static_cast<double>(z);
+    double m2_lo = 1.9950 / static_cast<double>(z) - iso_tol;
+    double m2_hi = 2.0070 / static_cast<double>(z) + iso_tol;
+    double i_contam = 0.0;
+    for (const auto& pk : peaks_buf) {
+        if (std::abs(pk.first - target_mz) <= target_tol) continue;
+        if (i_target > 0.0 && pk.first > target_mz) {
+            double dm = pk.first - target_mz;
+            if (pk.second <= 1.2 * i_target &&
+                (std::abs(dm - m1_step) <= iso_tol || (dm >= m2_lo && dm <= m2_hi))) {
+                continue;
+            }
+        }
+        i_contam += pk.second;
+    }
+    out_i_target = i_target;
+    out_i_contam = i_contam;
+}
 
 static void collect_ms2_metadata(
     DecodedFile& file,
@@ -89,11 +210,35 @@ static void collect_ms2_metadata(
         records = file.ms2;
     }
 
-    int32_t cached_parent = -1;
-    const double* cached_mz = nullptr;
-    const double* cached_int = nullptr;
-    size_t cached_n = 0;
-    std::vector<double> ms1_scratch;
+    // Two-slot scan cache avoids repeated disk pread() when computing prev+next bracketing PIF
+    struct ScanSlot {
+        int32_t idx = -1;
+        const double* mz = nullptr;
+        const double* y = nullptr;
+        size_t n = 0;
+        std::vector<double> scratch;
+    };
+    ScanSlot slots[2];
+    int lru = 0;
+    auto read_cached = [&](int32_t sidx, const double*& pmz, const double*& py, size_t& n) {
+        for (int k = 0; k < 2; ++k) {
+            if (slots[k].idx == sidx) {
+                pmz = slots[k].mz;
+                py = slots[k].y;
+                n = slots[k].n;
+                lru = 1 - k;
+                return;
+            }
+        }
+        int k = lru;
+        lru = 1 - k;
+        ms1.read_scan(static_cast<size_t>(sidx), slots[k].mz, slots[k].y, slots[k].n, slots[k].scratch);
+        slots[k].idx = sidx;
+        pmz = slots[k].mz;
+        py = slots[k].y;
+        n = slots[k].n;
+    };
+    std::vector<std::pair<double, double>> pif_buf;
 
     for (auto& rec : records) {
         if (rec.polarity == POL_UNKNOWN) {
@@ -118,66 +263,154 @@ static void collect_ms2_metadata(
         }
 
         const auto& eff = get_pol_cfg(rec.polarity, cfg_by_pol, default_cfg);
+
+        int32_t parent = -1;
+        if (rec.polarity == POL_POSITIVE) parent = rec.prev_ms1_pos;
+        else if (rec.polarity == POL_NEGATIVE) parent = rec.prev_ms1_neg;
+        else parent = rec.prev_ms1_unk;
+        if (parent < 0) {
+            int32_t cands[3] = {rec.prev_ms1_pos, rec.prev_ms1_neg, rec.prev_ms1_unk};
+            int32_t only = -1;
+            int cnt = 0;
+            for (int k = 0; k < 3; ++k) {
+                if (cands[k] >= 0) { only = cands[k]; ++cnt; }
+            }
+            if (cnt == 1 && (ms1.polarities[only] == POL_UNKNOWN || rec.polarity == POL_UNKNOWN)) {
+                parent = only;
+            }
+        }
+        bool valid_parent = (
+            parent >= 0 && std::isfinite(rec.rt) && std::isfinite(rec.precursor_mz) &&
+            (rec.rt - ms1.rts[parent]) >= 0.0 &&
+            (rec.rt - ms1.rts[parent]) <= eff.precursor_max_age_seconds &&
+            (rec.precursor_ref.empty() || matches_parent_ref(ms1, parent, rec.precursor_ref))
+        );
+
         if (std::isfinite(rec.precursor_intensity) && rec.precursor_intensity > 0.0) {
             rec.intensity_source = 1;  // "metadata"
         } else {
             rec.precursor_intensity = std::numeric_limits<double>::quiet_NaN();
             rec.intensity_source = 0;  // "unavailable"
-            int32_t parent = -1;
-            if (rec.polarity == POL_POSITIVE) parent = rec.prev_ms1_pos;
-            else if (rec.polarity == POL_NEGATIVE) parent = rec.prev_ms1_neg;
-            else parent = rec.prev_ms1_unk;
-
-            if (parent < 0) {
-                int32_t cands[3] = {rec.prev_ms1_pos, rec.prev_ms1_neg, rec.prev_ms1_unk};
-                int32_t only = -1;
-                int cnt = 0;
-                for (int k = 0; k < 3; ++k) {
-                    if (cands[k] >= 0) { only = cands[k]; ++cnt; }
-                }
-                if (cnt == 1 && (ms1.polarities[only] == POL_UNKNOWN || rec.polarity == POL_UNKNOWN)) {
-                    parent = only;
+            if (valid_parent) {
+                double tol = lookup_radius(
+                    rec.precursor_mz, eff.ms2_mz_tolerance_da, eff.ms2_mz_tolerance_ppm, eff.regions, 1
+                );
+                const double* pmz = nullptr;
+                const double* pint = nullptr;
+                size_t n = 0;
+                read_cached(parent, pmz, pint, n);
+                size_t left = static_cast<size_t>(std::lower_bound(pmz, pmz + n, rec.precursor_mz - tol) - pmz);
+                size_t right = static_cast<size_t>(std::upper_bound(pmz, pmz + n, rec.precursor_mz + tol) - pmz);
+                if (right > left) {
+                    double val = 0.0;
+                    if (ms1.centroided[parent]) {
+                        size_t best_j = left;
+                        double best_d = std::abs(pmz[left] - rec.precursor_mz);
+                        for (size_t j = left + 1; j < right; ++j) {
+                            double d = std::abs(pmz[j] - rec.precursor_mz);
+                            if (d < best_d) { best_d = d; best_j = j; }
+                        }
+                        val = pint[best_j];
+                    } else {
+                        val = pint[left];
+                        for (size_t j = left + 1; j < right; ++j) {
+                            if (pint[j] > val) val = pint[j];
+                        }
+                    }
+                    if (val > 0.0) {
+                        rec.precursor_intensity = val;
+                        rec.intensity_source = 2;  // "preceding_ms1"
+                        rec.intensity_polarity = ms1.polarities[parent];
+                    }
                 }
             }
+        }
 
-            if (parent >= 0 && std::isfinite(rec.rt) && std::isfinite(rec.precursor_mz)) {
-                double age = rec.rt - ms1.rts[parent];
-                if (age >= 0.0 && age <= eff.precursor_max_age_seconds &&
-                    (rec.precursor_ref.empty() || matches_parent_ref(ms1, parent, rec.precursor_ref))) {
-                    double tol = lookup_radius(
-                        rec.precursor_mz, eff.ms2_mz_tolerance_da, eff.ms2_mz_tolerance_ppm, eff.regions, 1
-                    );
-                    if (parent != cached_parent) {
-                        ms1.read_scan(static_cast<size_t>(parent), cached_mz, cached_int, cached_n, ms1_scratch);
-                        cached_parent = parent;
-                    }
-                    const double* pmz = cached_mz;
-                    const double* pint = cached_int;
-                    size_t n = cached_n;
-                    size_t left = static_cast<size_t>(std::lower_bound(pmz, pmz + n, rec.precursor_mz - tol) - pmz);
-                    size_t right = static_cast<size_t>(std::upper_bound(pmz, pmz + n, rec.precursor_mz + tol) - pmz);
-                    if (right > left) {
-                        double val = 0.0;
-                        if (ms1.centroided[parent]) {
-                            size_t best_j = left;
-                            double best_d = std::abs(pmz[left] - rec.precursor_mz);
-                            for (size_t j = left + 1; j < right; ++j) {
-                                double d = std::abs(pmz[j] - rec.precursor_mz);
-                                if (d < best_d) { best_d = d; best_j = j; }
-                            }
-                            val = pint[best_j];
-                        } else {
-                            val = pint[left];
-                            for (size_t j = left + 1; j < right; ++j) {
-                                if (pint[j] > val) val = pint[j];
-                            }
-                        }
-                        if (val > 0.0) {
-                            rec.precursor_intensity = val;
-                            rec.intensity_source = 2;  // "preceding_ms1"
-                            rec.intensity_polarity = ms1.polarities[parent];
-                        }
-                    }
+        // Bracketing MS1 Precursor Ion Fraction (PIF / precursor_purity).
+        // Uses the chronologically closest preceding same-polarity MS1 regardless of whether
+        // precursor_ref points 1-2 cycles earlier (pipelined Exploris/Tribrid DDA).
+        bool valid_pif_prev = (
+            parent >= 0 && std::isfinite(rec.rt) && std::isfinite(rec.precursor_mz) &&
+            (rec.rt - ms1.rts[parent]) >= 0.0 &&
+            (rec.rt - ms1.rts[parent]) <= eff.precursor_max_age_seconds
+        );
+        rec.precursor_purity = std::numeric_limits<double>::quiet_NaN();
+        if (rec.precursor_count == 1 && std::isfinite(rec.precursor_mz) && std::isfinite(rec.rt)) {
+            double ms1_rad = lookup_radius(
+                rec.precursor_mz, eff.mz_tolerance_da, eff.mz_tolerance_ppm, eff.regions, 0
+            );
+            double target_tol = std::max(0.01, ms1_rad);
+            double win_lo = 0.0, win_hi = 0.0;
+            isolation_window_bounds_cpp(rec, target_tol, win_lo, win_hi);
+
+            bool has1 = false, has2 = false;
+            double it1 = 0.0, ic1 = 0.0, t1 = 0.0;
+            double it2 = 0.0, ic2 = 0.0, t2 = 0.0;
+            if (valid_pif_prev) {
+                const double* pmz = nullptr;
+                const double* pint = nullptr;
+                size_t n = 0;
+                read_cached(parent, pmz, pint, n);
+                scan_pif_components_cpp(
+                    pmz, pint, n, ms1.centroided[parent] != 0,
+                    rec.precursor_mz, win_lo, win_hi, target_tol,
+                    rec.precursor_charge, rec.has_charge,
+                    it1, ic1, pif_buf
+                );
+                t1 = ms1.rts[parent];
+                has1 = true;
+            }
+            int32_t nxt = -1;
+            if (rec.polarity == POL_POSITIVE) {
+                nxt = rec.next_ms1_pos;
+            } else if (rec.polarity == POL_NEGATIVE) {
+                nxt = rec.next_ms1_neg;
+            } else if (valid_pif_prev) {
+                int8_t ep = ms1.polarities[parent];
+                if (ep == POL_POSITIVE) nxt = rec.next_ms1_pos;
+                else if (ep == POL_NEGATIVE) nxt = rec.next_ms1_neg;
+                else nxt = rec.next_ms1_unk;
+            } else {
+                int32_t nc[3] = {rec.next_ms1_pos, rec.next_ms1_neg, rec.next_ms1_unk};
+                for (int k = 0; k < 3; ++k) {
+                    if (nc[k] >= 0 && (nxt < 0 || nc[k] < nxt)) nxt = nc[k];
+                }
+            }
+            if (nxt >= 0 && (ms1.rts[nxt] - rec.rt) >= 0.0 &&
+                (ms1.rts[nxt] - rec.rt) <= eff.precursor_max_age_seconds) {
+                const double* nmz = nullptr;
+                const double* nint = nullptr;
+                size_t nn = 0;
+                read_cached(nxt, nmz, nint, nn);
+                scan_pif_components_cpp(
+                    nmz, nint, nn, ms1.centroided[nxt] != 0,
+                    rec.precursor_mz, win_lo, win_hi, target_tol,
+                    rec.precursor_charge, rec.has_charge,
+                    it2, ic2, pif_buf
+                );
+                t2 = ms1.rts[nxt];
+                has2 = true;
+            }
+            double i_t = 0.0, i_c = 0.0;
+            bool ok_pif = false;
+            if (has1 && has2 && t2 > t1) {
+                double alpha = std::max(0.0, std::min(1.0, (rec.rt - t1) / (t2 - t1)));
+                i_t = (1.0 - alpha) * it1 + alpha * it2;
+                i_c = (1.0 - alpha) * ic1 + alpha * ic2;
+                ok_pif = true;
+            } else if (has1) {
+                i_t = it1;
+                i_c = ic1;
+                ok_pif = true;
+            } else if (has2) {
+                i_t = it2;
+                i_c = ic2;
+                ok_pif = true;
+            }
+            if (ok_pif) {
+                double tot = i_t + i_c;
+                if (tot > 0.0 && std::isfinite(tot)) {
+                    rec.precursor_purity = std::max(0.0, std::min(1.0, i_t / tot));
                 }
             }
         }
@@ -307,39 +540,114 @@ static void apply_ms2_assignments_cpp(
         feat.best_ms2_peak_count = -1;
         feat.best_ms2_fragment_intensity = 0.0;
         feat.has_best_ms2_fragment_intensity = false;
+        feat.best_ms2_precursor_purity = 0.0;
+        feat.has_best_ms2_precursor_purity = false;
         feat.best_ms2_precursor_intensity = 0.0;
         feat.has_best_ms2_precursor_intensity = false;
         feat.best_ms2_record_idx = -1;
         if (idxs.empty()) continue;
 
-        auto get_val = [&](const MS2RecordRec& rec, bool& has_v) -> double {
-            double v = (opts.best_ms2_mode == 0) ? rec.fragment_intensity : rec.precursor_intensity;
-            has_v = std::isfinite(v);
-            return has_v ? v : -1.0;
-        };
-
         int32_t best_idx = idxs[0];
-        auto better = [&](int32_t cand, int32_t cur) -> bool {
-            const auto& rc1 = records[cand];
-            const auto& rc0 = records[cur];
-            bool hv1 = false, hv0 = false;
-            double v1 = get_val(rc1, hv1), v0 = get_val(rc0, hv0);
-            double d1 = std::abs(rc1.rt - feat.rt_apex);
-            double d0 = std::abs(rc0.rt - feat.rt_apex);
-            if (opts.best_ms2_mode == 2) {  // apex
-                if (-d1 != -d0) return (-d1) > (-d0);
-                if (v1 != v0) return v1 > v0;
-                return rc1.spectrum_index < rc0.spectrum_index;
-            } else {
-                if (hv1 != hv0) return hv1;
-                if (v1 != v0) return v1 > v0;
-                if (-d1 != -d0) return (-d1) > (-d0);
-                return rc1.spectrum_index < rc0.spectrum_index;
+        bool has_best_signal = false;
+
+        if (opts.best_ms2_mode == 3) {  // purity_weighted
+            size_t nc = idxs.size();
+            bool use_clean = false;
+            for (size_t k = 0; k < nc; ++k) {
+                double cv = records[idxs[k]].clean_fragment_intensity;
+                if (std::isfinite(cv) && cv > 0.0) { use_clean = true; break; }
             }
-        };
-        for (size_t k = 1; k < idxs.size(); ++k) {
-            if (better(idxs[k], best_idx)) best_idx = idxs[k];
+            std::vector<double> eff_pifs(nc, 0.5);
+            std::vector<double> s_targets(nc, 0.0);
+            std::vector<int32_t> n_effs(nc, 0);
+            double s_max = 0.0;
+            for (size_t k = 0; k < nc; ++k) {
+                const auto& r = records[idxs[k]];
+                double pif = std::isfinite(r.precursor_purity)
+                                 ? std::max(0.01, std::min(1.0, r.precursor_purity))
+                                 : 0.5;
+                double f_eff = 0.0;
+                int32_t n_eff = 0;
+                if (use_clean) {
+                    if (std::isfinite(r.clean_fragment_intensity) && r.clean_fragment_intensity > 0.0)
+                        f_eff = r.clean_fragment_intensity;
+                    if (r.informative_peak_count > 0) n_eff = r.informative_peak_count;
+                } else {
+                    if (std::isfinite(r.fragment_intensity) && r.fragment_intensity > 0.0)
+                        f_eff = r.fragment_intensity;
+                    if (r.peak_count > 0) n_eff = r.peak_count;
+                    else if (r.has_peaks && r.peak_rec_idx >= 0) {
+                        size_t pri = static_cast<size_t>(r.peak_rec_idx);
+                        n_eff = static_cast<int32_t>(ms2_peaks.offsets[pri + 1] - ms2_peaks.offsets[pri]);
+                    }
+                }
+                double st = pif * f_eff;
+                eff_pifs[k] = pif;
+                s_targets[k] = st;
+                n_effs[k] = n_eff;
+                if (st > s_max) s_max = st;
+            }
+            has_best_signal = (s_max > 0.0);
+            std::vector<double> scores(nc, 0.0);
+            if (has_best_signal) {
+                for (size_t k = 0; k < nc; ++k) {
+                    if (s_targets[k] <= 0.0) continue;
+                    double pif = eff_pifs[k];
+                    double g_sens = std::max(0.05, std::min(1.0, 1.0 + std::log10(s_targets[k] / s_max) / 3.0));
+                    double g_pk = (n_effs[k] > 0)
+                                      ? (static_cast<double>(n_effs[k]) / static_cast<double>(n_effs[k] + 2))
+                                      : 0.1;
+                    scores[k] = (pif * pif) * g_sens * g_pk;
+                }
+            }
+            size_t best_k = 0;
+            for (size_t k = 1; k < nc; ++k) {
+                const auto& rc1 = records[idxs[k]];
+                const auto& rc0 = records[idxs[best_k]];
+                double d1 = std::abs(rc1.rt - feat.rt_apex);
+                double d0 = std::abs(rc0.rt - feat.rt_apex);
+                bool is_better = false;
+                if (!has_best_signal) {
+                    if (-d1 != -d0) is_better = (-d1) > (-d0);
+                    else is_better = rc1.spectrum_index < rc0.spectrum_index;
+                } else {
+                    if (scores[k] != scores[best_k]) is_better = scores[k] > scores[best_k];
+                    else if (-d1 != -d0) is_better = (-d1) > (-d0);
+                    else is_better = rc1.spectrum_index < rc0.spectrum_index;
+                }
+                if (is_better) best_k = k;
+            }
+            best_idx = idxs[best_k];
+        } else {
+            auto get_val = [&](const MS2RecordRec& rec, bool& has_v) -> double {
+                double v = (opts.best_ms2_mode == 0) ? rec.fragment_intensity : rec.precursor_intensity;
+                has_v = std::isfinite(v);
+                return has_v ? v : -1.0;
+            };
+            auto better = [&](int32_t cand, int32_t cur) -> bool {
+                const auto& rc1 = records[cand];
+                const auto& rc0 = records[cur];
+                bool hv1 = false, hv0 = false;
+                double v1 = get_val(rc1, hv1), v0 = get_val(rc0, hv0);
+                double d1 = std::abs(rc1.rt - feat.rt_apex);
+                double d0 = std::abs(rc0.rt - feat.rt_apex);
+                if (opts.best_ms2_mode == 2) {  // apex
+                    if (-d1 != -d0) return (-d1) > (-d0);
+                    if (v1 != v0) return v1 > v0;
+                    return rc1.spectrum_index < rc0.spectrum_index;
+                } else {
+                    if (hv1 != hv0) return hv1;
+                    if (v1 != v0) return v1 > v0;
+                    if (-d1 != -d0) return (-d1) > (-d0);
+                    return rc1.spectrum_index < rc0.spectrum_index;
+                }
+            };
+            for (size_t k = 1; k < idxs.size(); ++k) {
+                if (better(idxs[k], best_idx)) best_idx = idxs[k];
+            }
+            get_val(records[best_idx], has_best_signal);
         }
+
         const auto& best = records[best_idx];
         feat.best_ms2_record_idx = best_idx;
         feat.best_ms2_scan_number = best.scan_number;
@@ -356,15 +664,15 @@ static void apply_ms2_assignments_cpp(
         }
         feat.best_ms2_fragment_intensity = best.fragment_intensity;
         feat.has_best_ms2_fragment_intensity = std::isfinite(best.fragment_intensity);
+        feat.best_ms2_precursor_purity = best.precursor_purity;
+        feat.has_best_ms2_precursor_purity = std::isfinite(best.precursor_purity);
         feat.best_ms2_precursor_intensity = best.precursor_intensity;
         feat.has_best_ms2_precursor_intensity = std::isfinite(best.precursor_intensity);
 
         if (best.scan_number < 0 || scan_num_counts[best.scan_number] > 1) {
             stats.best_ms2_identifier_fallbacks.push_back({fid, best.native_id, best.spectrum_index});
         }
-        bool hv = false;
-        get_val(best, hv);
-        if (opts.best_ms2_mode != 2 && !hv) {
+        if (opts.best_ms2_mode != 2 && !has_best_signal) {
             stats.best_ms2_apex_fallback_feature_ids.push_back(fid);
         }
     }
@@ -411,6 +719,9 @@ static std::vector<MS2AssignRec> associate_ms2_cpp(
             rec.precursor_intensity = std::numeric_limits<double>::quiet_NaN();
             rec.intensity_source = 0;
         }
+        if (mixed && rec.polarity == POL_UNKNOWN) {
+            rec.precursor_purity = std::numeric_limits<double>::quiet_NaN();
+        }
         const auto& eff = get_pol_cfg(rec.polarity, cfg_by_pol, default_cfg);
         const char* inel = ineligible_reason_cpp(rec, eff);
         if (inel != nullptr) {
@@ -430,13 +741,16 @@ static std::vector<MS2AssignRec> associate_ms2_cpp(
         size_t right = static_cast<size_t>(
             std::upper_bound(sorted_masses.begin(), sorted_masses.end(), rec.precursor_mz + tol) - sorted_masses.begin()
         );
+        bool any_mass_cand = false;
         pol_cands.clear();
         for (size_t k = left; k < right; ++k) {
             size_t fi = order[k];
             const auto& f = state.features[fi];
+            if (!(std::abs(f.mz - rec.precursor_mz) < tol)) continue;
+            any_mass_cand = true;
             bool pol_ok = (f.polarity == rec.polarity) ||
                           (!mixed && (rec.polarity == POL_UNKNOWN || f.polarity == POL_UNKNOWN));
-            if (pol_ok && std::abs(f.mz - rec.precursor_mz) < tol) {
+            if (pol_ok) {
                 pol_cands.push_back(fi);
             }
         }
@@ -461,7 +775,7 @@ static std::vector<MS2AssignRec> associate_ms2_cpp(
             }
         }
         if (cands.empty()) {
-            const char* reason = (left >= right) ? "no_feature_mz"
+            const char* reason = (!any_mass_cand) ? "no_feature_mz"
                                : pol_cands.empty() ? "no_feature_polarity"
                                                    : "no_feature_rt";
             assignments.push_back({-1, reason});
@@ -550,10 +864,11 @@ static std::pair<size_t, size_t> local_bounds_cpp(
     double step = median_inplace(sc1.data(), n - 1);
     if (step <= 0.0) return {0, n - 1};
 
-    size_t count = std::min<size_t>(
-        4 * n,
-        std::max<size_t>(2, static_cast<size_t>(std::ceil((t[n - 1] - t[0]) / step)) + 1)
-    );
+    double raw_steps = std::ceil((t[n - 1] - t[0]) / step);
+    double max_steps = static_cast<double>(4 * n);
+    size_t count = (!std::isfinite(raw_steps) || raw_steps >= max_steps)
+                       ? (4 * n)
+                       : std::min<size_t>(4 * n, std::max<size_t>(2, static_cast<size_t>(std::max(0.0, raw_steps)) + 1));
     std::vector<double> grid(count), interp_y(count);
     double span = t[n - 1] - t[0];
     double gstep = span / static_cast<double>(count - 1);
@@ -576,9 +891,12 @@ static std::pair<size_t, size_t> local_bounds_cpp(
     }
     double sigma = (cfg.smoothing_seconds > 0.0) ? (cfg.smoothing_seconds / gstep) : cfg.smoothing_sigma;
     gaussian_smooth_f64(interp_y.data(), count, std::max(sigma, 1e-6), false, smooth, sc1, sc2, wbuf);
-    int distance = (cfg.peak_distance_seconds > 0.0)
-                       ? std::max(1, static_cast<int>(std::ceil(cfg.peak_distance_seconds / gstep)))
-                       : cfg.peak_distance;
+    int distance = cfg.peak_distance;
+    if (cfg.peak_distance_seconds > 0.0) {
+        double dval = std::ceil(cfg.peak_distance_seconds / gstep);
+        if (!std::isfinite(dval) || dval > static_cast<double>(count)) dval = static_cast<double>(count);
+        distance = std::max(1, static_cast<int>(dval));
+    }
 
     // scipy.signal.find_peaks on [0.0, smooth..., 0.0]
     size_t plen = count + 2;
@@ -736,6 +1054,7 @@ struct GapMeasurement {
     double core3_level = 0.0;
     bool noisy_guard = false;
     bool jagged_dense = false;
+    bool hits_poor_shape = false;
 };
 
 static void impute_missing_height_cpp(
@@ -772,7 +1091,12 @@ static void refine_measurement_cpp(
         return;
     }
     size_t ns = meas.sample_rts.size();
-    if (ns == 0) return;
+    if (ns == 0) {
+        // Mirror ms1_quant_status ("ambiguous_polarity"=7 -> 8, "no_ms1_scans"=8 -> 9)
+        if (feat.ms1_quant_status == 7) feat.gapfill_status = 8;
+        else if (feat.ms1_quant_status == 8) feat.gapfill_status = 9;
+        return;
+    }
     double center = feat.seed_precursor_mz;
     double radius = gapfill_radius_cpp(center, cfg);
     if (meas.sample_mz.empty()) {
@@ -866,20 +1190,13 @@ static void refine_measurement_cpp(
     }
 }
 
-static const char* seeded_prune_reason_cpp(
+static void classify_seeded_ms1_quality_cpp(
     FeatureRecCpp& feat, GapMeasurement& meas, const PolarityConfigCpp& cfg,
     const double* ty, const double* tt, size_t tn, std::vector<double>& gbuf
 ) {
     bool is_dense = (cfg.noise_mode == 1 && cfg.noise_estimator == 0 &&
                      meas.scans > 0 && meas.dense_scans * 2 >= meas.scans);
-    if (feat.scan_count <= 0) {
-        if (is_dense && (feat.ms1_quant_status == 2 || feat.ms1_quant_status == 3 ||
-                         feat.ms1_quant_status == 4 || feat.ms1_quant_status == 5)) {
-            return "noise_floor_ms2_seed";
-        }
-        return nullptr;
-    }
-    if (feat.ms1_quant_status != 1) return nullptr;
+    if (feat.scan_count <= 0 || feat.ms1_quant_status != 1) return;
     bool noisy_guard = meas.noisy_guard;
     bool jagged_dense = meas.jagged_dense;
     if (!meas.refine && ty != nullptr && tn > 0) {
@@ -907,10 +1224,15 @@ static const char* seeded_prune_reason_cpp(
         }
         meas.core3_level = core3_level_f64(ty, tn);
     }
+    if (meas.hits_poor_shape) {
+        feat.ms1_quant_status = 9;  // "poor_ms1_peak"
+        return;
+    }
     double gsim_lim = is_dense ? 0.70 : 0.50;
     if (cfg.peak_shape_guard && feat.scan_count >= 5 && noisy_guard &&
         feat.has_gsim && feat.gaussian_similarity < gsim_lim) {
-        return "noisy_ms1_gapfill";
+        feat.ms1_quant_status = 9;
+        return;
     }
     if (is_dense) {
         std::vector<double> thrs;
@@ -925,10 +1247,11 @@ static const char* seeded_prune_reason_cpp(
             double core3 = meas.core3_level;
             bool sig_core_ok = core3 >= std::max(0.45 * thr, 0.30 * height);
             if (meas.refine) {
-                if (!meas.has_continuity_core && height <= 2.0 * thr) return "noise_floor_ms2_seed";
-                if (height <= 2.5 * thr && !sig_core_ok) return "noise_floor_ms2_seed";
-                if (height <= thr && (gsim < 0.50 || (jagged_dense && gsim < 0.75)))
-                    return "noise_floor_ms2_seed";
+                if ((!meas.has_continuity_core && height <= 2.0 * thr) ||
+                    (height <= 2.5 * thr && !sig_core_ok) ||
+                    (height <= thr && (gsim < 0.50 || (jagged_dense && gsim < 0.75)))) {
+                    feat.ms1_quant_status = 9;
+                }
             } else if (ty != nullptr && tn > 0) {
                 double dt = 0.0;
                 if (tn > 1) {
@@ -944,16 +1267,18 @@ static const char* seeded_prune_reason_cpp(
                         break;
                     }
                 }
-                if (!has_local) return "noise_floor_ms2_seed";
+                if (!has_local) {
+                    feat.ms1_quant_status = 9;
+                    return;
+                }
                 bool has_core = has_continuity_core_f64(ty, tn, 3);
                 if (height <= 2.5 * thr &&
                     (!has_core || !sig_core_ok || gsim < 0.50 || (jagged_dense && gsim < 0.75))) {
-                    return "noise_floor_ms2_seed";
+                    feat.ms1_quant_status = 9;
                 }
             }
         }
     }
-    return nullptr;
 }
 
 static void seed_ms2_features_cpp(
@@ -981,38 +1306,47 @@ static void seed_ms2_features_cpp(
     std::unordered_set<int8_t> ms2_non_unk;
     for (const auto& r : records) if (r.polarity != POL_UNKNOWN) ms2_non_unk.insert(r.polarity);
 
-    // Discarded span index by polarity
+    // Split discarded spans into poor_shape (peak_shape_guard) and bleed (eic_bleed) by polarity
     struct DiscIdx {
         std::vector<double> mz, r0, r1;
     };
-    std::unordered_map<int8_t, DiscIdx> disc_by_pol;
+    std::unordered_map<int8_t, DiscIdx> poor_by_pol, bleed_by_pol;
     if (!state.discarded_spans.empty()) {
-        std::unordered_map<int8_t, std::vector<DiscardedSpanCpp>> tmp;
-        for (const auto& d : state.discarded_spans) tmp[d.polarity].push_back(d);
-        for (auto& kv : tmp) {
-            auto& v = kv.second;
-            std::sort(v.begin(), v.end(), [](const DiscardedSpanCpp& a, const DiscardedSpanCpp& b) {
-                return a.mz < b.mz;
-            });
-            auto& idx = disc_by_pol[kv.first];
-            idx.mz.reserve(v.size());
-            idx.r0.reserve(v.size());
-            idx.r1.reserve(v.size());
-            for (const auto& d : v) {
-                idx.mz.push_back(d.mz);
-                idx.r0.push_back(d.rt_start);
-                idx.r1.push_back(d.rt_end);
-            }
+        std::unordered_map<int8_t, std::vector<DiscardedSpanCpp>> tmp_poor, tmp_bleed;
+        for (const auto& d : state.discarded_spans) {
+            if (d.is_bleed) tmp_bleed[d.polarity].push_back(d);
+            else tmp_poor[d.polarity].push_back(d);
         }
+        auto compile_idx = [](std::unordered_map<int8_t, std::vector<DiscardedSpanCpp>>& src,
+                              std::unordered_map<int8_t, DiscIdx>& dst) {
+            for (auto& kv : src) {
+                auto& v = kv.second;
+                std::sort(v.begin(), v.end(), [](const DiscardedSpanCpp& a, const DiscardedSpanCpp& b) {
+                    return a.mz < b.mz;
+                });
+                auto& idx = dst[kv.first];
+                idx.mz.reserve(v.size());
+                idx.r0.reserve(v.size());
+                idx.r1.reserve(v.size());
+                for (const auto& d : v) {
+                    idx.mz.push_back(d.mz);
+                    idx.r0.push_back(d.rt_start);
+                    idx.r1.push_back(d.rt_end);
+                }
+            }
+        };
+        compile_idx(tmp_poor, poor_by_pol);
+        compile_idx(tmp_bleed, bleed_by_pol);
     }
 
-    auto hits_discarded = [&](const MS2RecordRec& rec, int8_t pol, const PolarityConfigCpp& eff) -> bool {
-        if (disc_by_pol.empty()) return false;
-        auto it = disc_by_pol.find(pol);
-        if (it == disc_by_pol.end() && pol == POL_UNKNOWN && disc_by_pol.size() == 1) {
-            it = disc_by_pol.begin();
+    auto hits_span = [&](const MS2RecordRec& rec, int8_t pol, const PolarityConfigCpp& eff,
+                         const std::unordered_map<int8_t, DiscIdx>& by_pol) -> bool {
+        if (by_pol.empty()) return false;
+        auto it = by_pol.find(pol);
+        if (it == by_pol.end() && pol == POL_UNKNOWN && by_pol.size() == 1) {
+            it = by_pol.begin();
         }
-        if (it == disc_by_pol.end()) return false;
+        if (it == by_pol.end()) return false;
         const auto& d = it->second;
         double r1 = lookup_radius(rec.precursor_mz, eff.mz_tolerance_da, eff.mz_tolerance_ppm, eff.regions, 0);
         double r2 = lookup_radius(rec.precursor_mz, eff.ms2_mz_tolerance_da, eff.ms2_mz_tolerance_ppm, eff.regions, 1);
@@ -1035,20 +1369,25 @@ static void seed_ms2_features_cpp(
 
     size_t first_feature = state.features.size();
     std::vector<GapMeasurement> measurements;
-    std::set<std::pair<double, size_t>> seed_index;  // O(log N) sorted (mz, feat_idx)
+    std::unordered_map<size_t, size_t> feat_to_meas;
+    std::set<std::pair<double, size_t>> seed_index;        // O(log N) sorted (mz, feat_idx)
+    std::set<std::pair<double, size_t>> bleed_seed_index;  // O(log N) sorted (mz, feat_idx) for persistent_bleed
 
     for (size_t ri : rec_order) {
         const auto& rec = records[ri];
-        if (assignments[ri].feature_idx >= 0 || ineligible_reason_cpp(rec, default_cfg) != nullptr) {
+        if (assignments[ri].feature_idx >= 0) {
+            continue;
+        }
+        int8_t pol = rec.polarity;
+        if (pol == POL_UNKNOWN && pols.size() == 1) pol = pols[0];
+        const auto& eff = get_pol_cfg(pol, cfg_by_pol, default_cfg);
+        if (ineligible_reason_cpp(rec, eff) != nullptr) {
             continue;
         }
         if (rec.peak_count == 0) {
             assignments[ri] = {-1, "empty_ms2_spectrum"};
             continue;
         }
-        int8_t pol = rec.polarity;
-        if (pol == POL_UNKNOWN && pols.size() == 1) pol = pols[0];
-        const auto& eff = get_pol_cfg(pol, cfg_by_pol, default_cfg);
         int8_t ext_pol = pol;
         bool has_ext_pol = true;
         if (pol == POL_UNKNOWN && pols.size() > 1) {
@@ -1057,14 +1396,63 @@ static void seed_ms2_features_cpp(
             if (ms2_non_unk.size() <= 1) ext_pol = POL_UNKNOWN;
             else has_ext_pol = false;
         }
-        if (hits_discarded(rec, has_ext_pol ? ext_pol : pol, eff)) {
-            assignments[ri] = {-1, "discarded_ms1_noise"};
-            continue;
-        }
-        bool refined = eff.is_tuned;
         double tol = lookup_radius(
             rec.precursor_mz, eff.ms2_mz_tolerance_da, eff.ms2_mz_tolerance_ppm, eff.regions, 1
         );
+        if (has_ext_pol && hits_span(rec, ext_pol, eff, bleed_by_pol)) {
+            size_t best_bf = std::numeric_limits<size_t>::max();
+            if (!bleed_seed_index.empty()) {
+                auto lo = bleed_seed_index.lower_bound({rec.precursor_mz - tol, 0});
+                auto hi = bleed_seed_index.upper_bound({rec.precursor_mz + tol, std::numeric_limits<size_t>::max()});
+                double best_dm = 0.0;
+                for (auto it = lo; it != hi; ++it) {
+                    size_t j = it->second;
+                    const auto& fj = state.features[j];
+                    if (fj.polarity == pol && std::abs(fj.mz - rec.precursor_mz) <= tol) {
+                        double dm = std::abs(fj.mz - rec.precursor_mz);
+                        if (best_bf == std::numeric_limits<size_t>::max() ||
+                            dm < best_dm || (dm == best_dm && j < best_bf)) {
+                            best_bf = j;
+                            best_dm = dm;
+                        }
+                    }
+                }
+            }
+            if (best_bf != std::numeric_limits<size_t>::max()) {
+                auto& bf = state.features[best_bf];
+                if (rec.rt < bf.rt_start) bf.rt_start = rec.rt;
+                if (rec.rt > bf.rt_end) bf.rt_end = rec.rt;
+            } else {
+                best_bf = state.features.size();
+                FeatureRecCpp f;
+                f.mz = rec.precursor_mz;
+                f.rt_apex = rec.rt;
+                f.rt_start = rec.rt;
+                f.rt_end = rec.rt;
+                f.has_peak_height = false;
+                f.has_peak_area = false;
+                f.scan_count = 0;
+                f.has_apex_noise_threshold = false;
+                f.polarity = pol;
+                f.has_fwhm = false;
+                f.has_noise_score = false;
+                f.apex_scan_index = -1;
+                f.has_gsim = false;
+                f.feature_origin = 1;      // "ms2_seeded"
+                f.ms1_quant_status = 10;   // "persistent_bleed"
+                f.gapfill_status = 10;     // "persistent_bleed"
+                f.seed_precursor_mz = rec.precursor_mz;
+                f.seed_rt_seconds = rec.rt;
+                f.has_seed = true;
+                state.features.push_back(std::move(f));
+                bleed_seed_index.emplace(rec.precursor_mz, best_bf);
+            }
+            assignments[ri] = {static_cast<int32_t>(best_bf), "seeded"};
+            stats.ms2_seeded_scans += 1;
+            continue;
+        }
+        bool hits_poor_shape = has_ext_pol && hits_span(rec, ext_pol, eff, poor_by_pol);
+        bool refined = eff.is_tuned;
         size_t best_fi = std::numeric_limits<size_t>::max();
         if (!refined && !seed_index.empty()) {
             auto lo = seed_index.lower_bound({rec.precursor_mz - tol, 0});
@@ -1085,7 +1473,12 @@ static void seed_ms2_features_cpp(
                 }
             }
         }
-        if (best_fi == std::numeric_limits<size_t>::max()) {
+        if (best_fi != std::numeric_limits<size_t>::max()) {
+            if (hits_poor_shape) {
+                auto mit = feat_to_meas.find(best_fi);
+                if (mit != feat_to_meas.end()) measurements[mit->second].hits_poor_shape = true;
+            }
+        } else {
             best_fi = state.features.size();
             FeatureRecCpp f;
             f.mz = rec.precursor_mz;
@@ -1114,7 +1507,9 @@ static void seed_ms2_features_cpp(
             gm.polarity = ext_pol;
             gm.has_extraction_pol = has_ext_pol;
             gm.refine = refined;
+            gm.hits_poor_shape = hits_poor_shape;
             gm.sample_offsets.push_back(0);
+            feat_to_meas[best_fi] = measurements.size();
             measurements.push_back(std::move(gm));
 
             seed_index.emplace(rec.precursor_mz, best_fi);
@@ -1293,8 +1688,11 @@ static void seed_ms2_features_cpp(
                 bool is_dense_raw_scan = is_cent
                                              ? is_dense_cent
                                              : (use_robust ? scan_is_dense_cpp(smz, sy, sn, eff.noise_window_da) : false);
+                constexpr int64_t FAST_BINS = 64;
+                double fast_bin_val[FAST_BINS];
+                uint8_t fast_bin_ok[FAST_BINS];
+                std::memset(fast_bin_ok, 0, sizeof(fast_bin_ok));
                 std::unordered_map<int64_t, double> bin_cache;
-                bin_cache.reserve(16);
                 for (size_t k = 0; k < ref_ids.size(); ++k) {
                     size_t mi = ref_ids[k];
                     double dist = ref_dists[k];
@@ -1302,17 +1700,32 @@ static void seed_ms2_features_cpp(
                     double thr = eff.min_intensity;
                     if (mode_code >= 0) {
                         int64_t bkey = static_cast<int64_t>(std::floor(target / eff.noise_window_da));
-                        auto bit = bin_cache.find(bkey);
-                        if (bit != bin_cache.end()) {
-                            thr = bit->second;
+                        if (bkey >= 0 && bkey < FAST_BINS) {
+                            if (fast_bin_ok[bkey]) {
+                                thr = fast_bin_val[bkey];
+                            } else {
+                                thr = regional_threshold_query_cpp(
+                                    smz, sy, sn, target, eff.noise_window_da, eff.noise_fraction,
+                                    eff.noise_min_neighbors, eff.min_intensity, mode_code,
+                                    eff.noise_iterations, eff.noise_clip_sigma, eff.noise_sigma,
+                                    is_dense_raw_scan, scratch
+                                );
+                                fast_bin_val[bkey] = thr;
+                                fast_bin_ok[bkey] = 1;
+                            }
                         } else {
-                            thr = regional_threshold_query_cpp(
-                                smz, sy, sn, target, eff.noise_window_da, eff.noise_fraction,
-                                eff.noise_min_neighbors, eff.min_intensity, mode_code,
-                                eff.noise_iterations, eff.noise_clip_sigma, eff.noise_sigma,
-                                is_dense_raw_scan, scratch
-                            );
-                            bin_cache.emplace(bkey, thr);
+                            auto bit = bin_cache.find(bkey);
+                            if (bit != bin_cache.end()) {
+                                thr = bit->second;
+                            } else {
+                                thr = regional_threshold_query_cpp(
+                                    smz, sy, sn, target, eff.noise_window_da, eff.noise_fraction,
+                                    eff.noise_min_neighbors, eff.min_intensity, mode_code,
+                                    eff.noise_iterations, eff.noise_clip_sigma, eff.noise_sigma,
+                                    is_dense_raw_scan, scratch
+                                );
+                                bin_cache.emplace(bkey, thr);
+                            }
                         }
                     }
                     insert_top3_ref(measurements[mi].noise_refs, {dist, scan_rt, thr});
@@ -1325,8 +1738,11 @@ static void seed_ms2_features_cpp(
                 }
             }
             if (!dense_extra_ids.empty()) {
+                constexpr int64_t FAST_BINS = 64;
+                double fast_bin_val[FAST_BINS];
+                uint8_t fast_bin_ok[FAST_BINS];
+                std::memset(fast_bin_ok, 0, sizeof(fast_bin_ok));
                 std::unordered_map<int64_t, double> bin_cache;
-                bin_cache.reserve(16);
                 for (size_t k = 0; k < dense_extra_ids.size(); ++k) {
                     size_t mi = dense_extra_ids[k];
                     double dist = dense_extra_dists[k];
@@ -1334,17 +1750,32 @@ static void seed_ms2_features_cpp(
                     double dthr = eff.min_intensity;
                     if (mode_code >= 0) {
                         int64_t bkey = static_cast<int64_t>(std::floor(target / eff.noise_window_da));
-                        auto bit = bin_cache.find(bkey);
-                        if (bit != bin_cache.end()) {
-                            dthr = bit->second;
+                        if (bkey >= 0 && bkey < FAST_BINS) {
+                            if (fast_bin_ok[bkey]) {
+                                dthr = fast_bin_val[bkey];
+                            } else {
+                                dthr = regional_threshold_query_cpp(
+                                    raw_mz, raw_y, raw_n, target, eff.noise_window_da, eff.noise_fraction,
+                                    eff.noise_min_neighbors, eff.min_intensity, mode_code,
+                                    eff.noise_iterations, eff.noise_clip_sigma, eff.noise_sigma,
+                                    true, scratch
+                                );
+                                fast_bin_val[bkey] = dthr;
+                                fast_bin_ok[bkey] = 1;
+                            }
                         } else {
-                            dthr = regional_threshold_query_cpp(
-                                raw_mz, raw_y, raw_n, target, eff.noise_window_da, eff.noise_fraction,
-                                eff.noise_min_neighbors, eff.min_intensity, mode_code,
-                                eff.noise_iterations, eff.noise_clip_sigma, eff.noise_sigma,
-                                true, scratch
-                            );
-                            bin_cache.emplace(bkey, dthr);
+                            auto bit = bin_cache.find(bkey);
+                            if (bit != bin_cache.end()) {
+                                dthr = bit->second;
+                            } else {
+                                dthr = regional_threshold_query_cpp(
+                                    raw_mz, raw_y, raw_n, target, eff.noise_window_da, eff.noise_fraction,
+                                    eff.noise_min_neighbors, eff.min_intensity, mode_code,
+                                    eff.noise_iterations, eff.noise_clip_sigma, eff.noise_sigma,
+                                    true, scratch
+                                );
+                                bin_cache.emplace(bkey, dthr);
+                            }
                         }
                     }
                     insert_top3_ref(measurements[mi].dense_refs, {dist, scan_rt, dthr});
@@ -1380,7 +1811,6 @@ static void seed_ms2_features_cpp(
                 }
             }
 
-            bool keep_fixed_trace = opts.group_ions || eff.peak_shape_guard || use_robust;
             for (size_t mi : fixed_ids) {
                 auto& meas = measurements[mi];
                 auto& feat = state.features[meas.feat_idx];
@@ -1408,23 +1838,19 @@ static void seed_ms2_features_cpp(
                         feat.rt_apex = scan_rt;
                     }
                 }
-                if (keep_fixed_trace) {
-                    meas.trace_y.push_back(val);
-                    meas.trace_t.push_back(scan_rt);
-                }
+                meas.trace_y.push_back(val);
+                meas.trace_t.push_back(scan_rt);
             }
         }
     }
 
-    // Finalize and prune
-    std::unordered_map<size_t, std::string> pruned_reasons;
+    // Finalize measurements and classify MS1 quality (never delete non-empty MS2 features)
     for (auto& meas : measurements) {
         auto& feat = state.features[meas.feat_idx];
         const auto& eff = get_pol_cfg(feat.polarity, cfg_by_pol, default_cfg);
         if (meas.refine) {
             finish_refined(meas);
-            const char* pr = seeded_prune_reason_cpp(feat, meas, eff, nullptr, nullptr, 0, gbuf);
-            if (pr != nullptr) pruned_reasons[meas.feat_idx] = pr;
+            classify_seeded_ms1_quality_cpp(feat, meas, eff, nullptr, nullptr, 0, gbuf);
             continue;
         }
         if (meas.scans > 0) {
@@ -1443,42 +1869,12 @@ static void seed_ms2_features_cpp(
                 feat.trace_stop = static_cast<int64_t>(state.trace_y.size());
             }
             impute_missing_height_cpp(feat, meas, eff);
-            const char* pr = seeded_prune_reason_cpp(
+            classify_seeded_ms1_quality_cpp(
                 feat, meas, eff,
                 meas.trace_y.empty() ? nullptr : meas.trace_y.data(),
                 meas.trace_t.empty() ? nullptr : meas.trace_t.data(),
                 meas.trace_y.size(), gbuf
             );
-            if (pr != nullptr) pruned_reasons[meas.feat_idx] = pr;
-        }
-    }
-
-    if (!pruned_reasons.empty()) {
-        std::vector<FeatureRecCpp> retained;
-        retained.reserve(state.features.size() - pruned_reasons.size());
-        std::vector<int32_t> remap(state.features.size(), -1);
-        for (size_t i = 0; i < first_feature; ++i) {
-            remap[i] = static_cast<int32_t>(retained.size());
-            retained.push_back(std::move(state.features[i]));
-        }
-        for (size_t i = first_feature; i < state.features.size(); ++i) {
-            if (pruned_reasons.find(i) == pruned_reasons.end()) {
-                remap[i] = static_cast<int32_t>(retained.size());
-                retained.push_back(std::move(state.features[i]));
-            }
-        }
-        state.features.swap(retained);
-        for (auto& asg : assignments) {
-            if (asg.feature_idx >= 0) {
-                size_t old_i = static_cast<size_t>(asg.feature_idx);
-                auto pit = pruned_reasons.find(old_i);
-                if (pit != pruned_reasons.end()) {
-                    asg.feature_idx = -1;
-                    asg.reason = pit->second;
-                } else {
-                    asg.feature_idx = remap[old_i];
-                }
-            }
         }
     }
 
@@ -1513,7 +1909,7 @@ static void seed_ms2_features_cpp(
                         if (j < match_j) match_j = j;
                     }
                 }
-            } else if (feat.gapfill_status != 1 && feat.gapfill_status != 3) {
+            } else if (feat.gapfill_status != 3 && feat.gapfill_status != 10) {
                 double ms2_tol = lookup_radius(
                     feat.mz, eff.ms2_mz_tolerance_da, eff.ms2_mz_tolerance_ppm, eff.regions, 1
                 );
@@ -1535,9 +1931,9 @@ static void seed_ms2_features_cpp(
             } else {
                 size_t ni = retained.size();
                 mapping[oi] = static_cast<int32_t>(ni);
-                if (feat.gapfill_status == 1) {
+                if (feat.gapfill_status == 1 && feat.polarity != POL_UNKNOWN) {
                     peak_idx.emplace(feat.mz, ni);
-                } else if (feat.gapfill_status != 3) {
+                } else if (feat.gapfill_status != 3 && feat.gapfill_status != 10) {
                     fb_idx.emplace(feat.mz, ni);
                 }
                 retained.push_back(std::move(feat));
@@ -1562,6 +1958,15 @@ static void seed_ms2_features_cpp(
         stats.ms2_gapfill_status_counts[quant_status_str(state.features[i].ms1_quant_status)] += 1;
     }
     apply_ms2_assignments_cpp(file.ms2_peaks, state, records, assignments, opts, stats);
+    if (!bleed_seed_index.empty()) {
+        for (size_t i = first_feature; i < state.features.size(); ++i) {
+            auto& f = state.features[i];
+            if (f.ms1_quant_status == 10 && f.best_ms2_record_idx >= 0) {
+                double brt = records[static_cast<size_t>(f.best_ms2_record_idx)].rt;
+                if (std::isfinite(brt)) f.rt_apex = brt;
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -1704,7 +2109,7 @@ static void group_ions_cpp(
         apices[i] = f.rt_apex;
         heights[i] = f.has_peak_height ? f.peak_height : 0.0;
         pols[i] = f.polarity;
-        observed[i] = (f.scan_count > 0) ? 1 : 0;
+        observed[i] = (f.scan_count >= 3 && f.ms1_quant_status != 9 && f.ms1_quant_status != 10) ? 1 : 0;
     }
 
     std::vector<size_t> order(n);
@@ -1725,7 +2130,7 @@ static void group_ions_cpp(
 
     auto diff_tolerance = [&](double mz_val, int8_t pol) -> double {
         const auto& eff = get_pol_cfg(pol, cfg_by_pol, default_cfg);
-        if (cfg_by_pol.count(pol) > 0) {
+        if (eff.is_tuned) {
             return std::sqrt(2.0) * lookup_radius(mz_val, eff.mz_tolerance_da, eff.mz_tolerance_ppm, eff.regions, 0);
         }
         return std::max(eff.group_mz_tolerance_da, mz_val * eff.group_mz_tolerance_ppm * 1e-6);
@@ -1798,7 +2203,8 @@ static void group_ions_cpp(
     std::vector<uint8_t> in_rem(n, 0);
     for (size_t i = 0; i < n; ++i) {
         if ((pols[i] == POL_POSITIVE || pols[i] == POL_NEGATIVE) &&
-            state.features[i].scan_count >= 3 && heights[i] > 0.0) {
+            state.features[i].scan_count >= 3 && heights[i] > 0.0 &&
+            state.features[i].ms1_quant_status != 9 && state.features[i].ms1_quant_status != 10) {
             in_rem[i] = 1;
         }
     }
@@ -1992,7 +2398,8 @@ static void group_ions_cpp(
                                     if (nr_val != p.r) win = nr_val > p.r;
                                     else if (neg_rt != p.neg_rt) win = neg_rt > p.neg_rt;
                                     else if (neg_dm != p.neg_dm) win = neg_dm > p.neg_dm;
-                                    else win = hv > p.h;
+                                    else if (hv != p.h) win = hv > p.h;
+                                    else win = v < p.node;
                                 }
                                 if (win) {
                                     double tmz = masses[root] + step_v * (C13_DELTA / z);
@@ -2075,7 +2482,8 @@ static void group_ions_cpp(
             if (iso_child_root.count(v) || envelopes.count(v)) continue;
             const auto& fv = state.features[v];
             int8_t pol = pols[v];
-            if ((pol != POL_POSITIVE && pol != POL_NEGATIVE) || fv.feature_origin != 1 || fv.scan_count >= 3) {
+            if ((pol != POL_POSITIVE && pol != POL_NEGATIVE) ||
+                fv.feature_origin != 1 || fv.scan_count >= 3 || fv.ms1_quant_status == 10) {
                 continue;
             }
             const auto& eff = get_pol_cfg(pol, cfg_by_pol, default_cfg);
@@ -2313,7 +2721,7 @@ static void group_ions_cpp(
         f.group_id = static_cast<int32_t>(stats.ion_groups);
         f.isotope_state = "M+0";
         f.is_isotope = 0;
-        if (f.scan_count <= 0) continue;
+        if (!observed[anchor]) continue;
 
         attach_envelope(anchor);
         anchor_iso_set.clear();
@@ -2384,11 +2792,9 @@ static void group_ions_cpp(
             size_t stop = static_cast<size_t>(std::upper_bound(sorted_masses.begin(), sorted_masses.end(), hi_m) - sorted_masses.begin());
             if (stop <= first) continue;
 
-            // Find best eligible candidate minimizing (abs(apices[c] - apices[anchor]), priority[c])
-            size_t best_child = std::numeric_limits<size_t>::max();
-            double best_rt_diff = std::numeric_limits<double>::infinity();
-            size_t best_prio = std::numeric_limits<size_t>::max();
-
+            // Collect all eligible candidates and test in (rt_diff, priority) order
+            // so a non-correlating closer-RT feature never shadows the true partner.
+            cands.clear();
             for (size_t idx = first; idx < stop; ++idx) {
                 size_t c = sorted_ids[idx];
                 if (c == anchor || !observed[c] || pols[c] != f.polarity) continue;
@@ -2405,40 +2811,55 @@ static void group_ions_cpp(
                         if (cit->second != std::abs(iq.rule->charge)) continue;
                     }
                 }
-                if (rtd < best_rt_diff || (rtd == best_rt_diff && priority[c] < best_prio)) {
-                    best_child = c;
-                    best_rt_diff = rtd;
-                    best_prio = priority[c];
+                cands.push_back(c);
+            }
+            if (cands.empty()) continue;
+            if (cands.size() > 1) {
+                std::sort(cands.begin(), cands.end(), [&](size_t a, size_t b) {
+                    double da = std::abs(apices[a] - apices[anchor]);
+                    double db = std::abs(apices[b] - apices[anchor]);
+                    if (da != db) return da < db;
+                    return priority[a] < priority[b];
+                });
+            }
+
+            size_t best_child = std::numeric_limits<size_t>::max();
+            int cnt = 0;
+            double corr = std::numeric_limits<double>::quiet_NaN();
+            for (size_t cand_c : cands) {
+                int c_cnt = 0;
+                double c_corr = std::numeric_limits<double>::quiet_NaN();
+                if (pit != state.post_ms1.end() && anc_m >= 3) {
+                    double eic_tol = std::max(
+                        eff.group_eic_mz_tolerance_da,
+                        lookup_radius(masses[cand_c], eff.mz_tolerance_da, eff.mz_tolerance_ppm, eff.regions, 0)
+                    );
+                    querier.prepare_anchor(anchor, f.polarity, anc_t, anc_m, pit->second);
+                    querier.query_eic(pit->second, masses[cand_c], eic_tol, anc_m, eic_y);
+                    c_corr = pearson_pos_f64(anc_y, eic_y.data(), anc_m, c_cnt);
+                }
+                auto& g_cand = state.features[cand_c];
+                size_t cm = static_cast<size_t>(g_cand.trace_stop - g_cand.trace_start);
+                if ((f.feature_origin == 1 || g_cand.feature_origin == 1) && cm >= 3 && anc_m >= 3) {
+                    auto tr = trace_correlation_cpp(
+                        anc_y, anc_t, anc_m,
+                        state.trace_y.data() + g_cand.trace_start, state.trace_t.data() + g_cand.trace_start, cm,
+                        buf_x, buf_y
+                    );
+                    if (tr.first >= 3 && std::isfinite(tr.second) &&
+                        (c_cnt < 3 || !std::isfinite(c_corr) || tr.second > c_corr)) {
+                        c_cnt = tr.first;
+                        c_corr = tr.second;
+                    }
+                }
+                if (c_cnt >= 3 && std::isfinite(c_corr) && (c_corr > opts.group_min_correlation)) {
+                    best_child = cand_c;
+                    cnt = c_cnt;
+                    corr = c_corr;
+                    break;
                 }
             }
             if (best_child == std::numeric_limits<size_t>::max()) continue;
-
-            int cnt = 0;
-            double corr = std::numeric_limits<double>::quiet_NaN();
-            if (pit != state.post_ms1.end() && anc_m >= 3) {
-                double eic_tol = std::max(
-                    eff.group_eic_mz_tolerance_da,
-                    lookup_radius(masses[best_child], eff.mz_tolerance_da, eff.mz_tolerance_ppm, eff.regions, 0)
-                );
-                querier.prepare_anchor(anchor, f.polarity, anc_t, anc_m, pit->second);
-                querier.query_eic(pit->second, masses[best_child], eic_tol, anc_m, eic_y);
-                corr = pearson_pos_f64(anc_y, eic_y.data(), anc_m, cnt);
-            }
-            auto& g_cand = state.features[best_child];
-            size_t cm = static_cast<size_t>(g_cand.trace_stop - g_cand.trace_start);
-            if ((f.feature_origin == 1 || g_cand.feature_origin == 1) && cm >= 3 && anc_m >= 3) {
-                auto tr = trace_correlation_cpp(
-                    anc_y, anc_t, anc_m,
-                    state.trace_y.data() + g_cand.trace_start, state.trace_t.data() + g_cand.trace_start, cm,
-                    buf_x, buf_y
-                );
-                if (tr.first >= 3 && std::isfinite(tr.second) &&
-                    (cnt < 3 || !std::isfinite(corr) || tr.second > corr)) {
-                    cnt = tr.first;
-                    corr = tr.second;
-                }
-            }
-            if (cnt < 3 || !std::isfinite(corr) || !(corr > opts.group_min_correlation)) continue;
 
             own(best_child, anchor);
             auto& g = state.features[best_child];

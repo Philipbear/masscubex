@@ -23,8 +23,62 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#endif
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
 
 namespace mcx {
+
+// ============================================================================
+// Optional runtime libdeflate loader (zero hard dependency; seamless zlib fallback)
+// ============================================================================
+
+struct LibdeflateAPI {
+    using alloc_fn = void* (*)();
+    using free_fn = void (*)(void*);
+    using zlib_decomp_fn = int (*)(void*, const void*, size_t, void*, size_t, size_t*);
+    alloc_fn alloc_decompressor = nullptr;
+    free_fn free_decompressor = nullptr;
+    zlib_decomp_fn zlib_decompress = nullptr;
+    bool available = false;
+
+    static const LibdeflateAPI& get() {
+        static const LibdeflateAPI inst = []() {
+            LibdeflateAPI api;
+#if defined(__linux__) || defined(__APPLE__)
+            const char* candidates[] = {
+#if defined(__APPLE__)
+                "libdeflate.0.dylib",
+                "libdeflate.dylib",
+#else
+                "libdeflate.so.0",
+                "libdeflate.so",
+#endif
+            };
+            for (const char* name : candidates) {
+                void* handle = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+                if (!handle) continue;
+                auto f_alloc = reinterpret_cast<alloc_fn>(dlsym(handle, "libdeflate_alloc_decompressor"));
+                auto f_free = reinterpret_cast<free_fn>(dlsym(handle, "libdeflate_free_decompressor"));
+                auto f_decomp = reinterpret_cast<zlib_decomp_fn>(dlsym(handle, "libdeflate_zlib_decompress"));
+                if (f_alloc && f_free && f_decomp) {
+                    api.alloc_decompressor = f_alloc;
+                    api.free_decompressor = f_free;
+                    api.zlib_decompress = f_decomp;
+                    api.available = true;
+                    break;
+                }
+                dlclose(handle);
+            }
+#endif
+            return api;
+        }();
+        return inst;
+    }
+};
 
 // ============================================================================
 // Shared profile centroiding & bounded centroid merging
@@ -540,6 +594,76 @@ static const int8_t B64_LUT[256] = {
     -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
 };
 
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx2")))
+static bool decode_base64_avx2_prefix(
+    const char* p, size_t blocks, uint8_t* out, size_t& out_blocks_done
+) {
+    // Process 8 base64 blocks (32 chars -> 24 bytes) per iteration, keeping >= 2 blocks tail
+    // so 16-byte unaligned stores never write past the exact output buffer end.
+    const __m256i lut_lo = _mm256_setr_epi8(
+        0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+        0x11, 0x11, 0x13, 0x1A, 0x1B, 0x1B, 0x1B, 0x1A,
+        0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+        0x11, 0x11, 0x13, 0x1A, 0x1B, 0x1B, 0x1B, 0x1A
+    );
+    const __m256i lut_hi = _mm256_setr_epi8(
+        0x10, 0x10, 0x01, 0x02, 0x04, 0x08, 0x04, 0x08,
+        0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+        0x10, 0x10, 0x01, 0x02, 0x04, 0x08, 0x04, 0x08,
+        0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10
+    );
+    const __m256i lut_roll = _mm256_setr_epi8(
+        0, 0, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 16, 0, 0,
+        0, 0, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 16, 0, 0
+    );
+    const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+    const __m256i c_2f = _mm256_set1_epi8(0x2F);
+    const __m256i c_11 = _mm256_set1_epi8(11);
+    const __m256i mult1 = _mm256_set1_epi32(0x01400140);
+    const __m256i mult2 = _mm256_set1_epi32(0x00011000);
+    const __m256i shuf = _mm256_setr_epi8(
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1,
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1
+    );
+    size_t b = 0;
+    uint8_t* dst = out;
+    while (b + 10 <= blocks) {
+        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 4 * b));
+        __m256i hi = _mm256_and_si256(_mm256_srli_epi32(v, 4), mask_0f);
+        __m256i lo = _mm256_and_si256(v, mask_0f);
+        __m256i err = _mm256_and_si256(
+            _mm256_shuffle_epi8(lut_lo, lo),
+            _mm256_shuffle_epi8(lut_hi, hi)
+        );
+        if (!_mm256_testz_si256(err, err)) {
+            out_blocks_done = b;
+            return false;
+        }
+        __m256i eq2f = _mm256_cmpeq_epi8(v, c_2f);
+        __m256i roll_idx = _mm256_add_epi8(hi, _mm256_and_si256(eq2f, c_11));
+        __m256i vals = _mm256_add_epi8(v, _mm256_shuffle_epi8(lut_roll, roll_idx));
+        __m256i m1 = _mm256_maddubs_epi16(vals, mult1);
+        __m256i m2 = _mm256_madd_epi16(m1, mult2);
+        __m256i packed = _mm256_shuffle_epi8(m2, shuf);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm256_castsi256_si128(packed));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 12), _mm256_extracti128_si256(packed, 1));
+        b += 8;
+        dst += 24;
+    }
+    out_blocks_done = b;
+    return true;
+}
+
+static inline bool has_avx2_runtime() {
+    static const bool supported = []() -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") != 0;
+    }();
+    return supported;
+}
+#endif
+
 static bool decode_base64_clean(const char* src, size_t n, std::vector<uint8_t>& out, std::string& clean_buf) {
     auto decode_strict = [&](const char* p, size_t m) -> bool {
         if ((m & 3) != 0) return false;
@@ -549,7 +673,16 @@ static bool decode_base64_clean(const char* src, size_t n, std::vector<uint8_t>&
         out.resize((m / 4) * 3 - pad);
         size_t oi = 0;
         size_t blocks = m / 4;
-        for (size_t b = 0; b < blocks; ++b) {
+        size_t b = 0;
+#if defined(__x86_64__) && defined(__GNUC__)
+        if (blocks >= 16 && has_avx2_runtime()) {
+            size_t done_b = 0;
+            if (!decode_base64_avx2_prefix(p, blocks, out.data(), done_b)) return false;
+            b = done_b;
+            oi = b * 3;
+        }
+#endif
+        for (; b < blocks; ++b) {
             const char* q = p + 4 * b;
             int8_t v0 = B64_LUT[static_cast<unsigned char>(q[0])];
             int8_t v1 = B64_LUT[static_cast<unsigned char>(q[1])];
@@ -624,17 +757,47 @@ static bool decode_base64_clean(const char* src, size_t n, std::vector<uint8_t>&
     return false;
 }
 
-static void zlib_inflate_reuse(z_stream& zs, const uint8_t* src, size_t n, std::vector<uint8_t>& out) {
+static void zlib_inflate_reuse(
+    z_stream& zs, void* ld_decomp, const uint8_t* src, size_t n, size_t expected_bytes, std::vector<uint8_t>& out
+) {
+    if (n == 0) throw std::runtime_error("Corrupt zlib binary payload");
+    // Deflate max theoretical compression ratio is 1032:1; cap initial pre-allocation from untrusted
+    // XML metadata so a tiny corrupt payload cannot force multi-GB allocation per thread.
+    constexpr size_t MAX_INFLATE_BYTES = static_cast<size_t>(2ULL) << 30;  // 2 GiB safety ceiling
+    size_t ratio_cap = (n <= (MAX_INFLATE_BYTES / 1032ULL)) ? std::max<size_t>(n * 1032ULL + 1024ULL, 65536ULL) : MAX_INFLATE_BYTES;
+    size_t init_cap = (expected_bytes > 0) ? std::min(expected_bytes, ratio_cap) : std::min<size_t>(std::max<size_t>(n * 3, 256), MAX_INFLATE_BYTES);
+
+    if (ld_decomp != nullptr) {
+        const auto& ld = LibdeflateAPI::get();
+        size_t cap = init_cap;
+        out.resize(cap);
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            size_t actual = 0;
+            int res = ld.zlib_decompress(ld_decomp, src, n, out.data(), out.size(), &actual);
+            if (res == 0) {  // LIBDEFLATE_SUCCESS
+                out.resize(actual);
+                return;
+            }
+            if (res == 3) {  // LIBDEFLATE_INSUFFICIENT_SPACE
+                if (out.size() >= MAX_INFLATE_BYTES) throw std::runtime_error("zlib payload exceeds maximum size");
+                cap = (out.size() <= MAX_INFLATE_BYTES / 2) ? (out.size() * 2) : MAX_INFLATE_BYTES;
+                out.resize(cap);
+                continue;
+            }
+            break;  // Fall back to standard zlib for edge-case/error diagnostics
+        }
+    }
     out.clear();
     if (inflateReset(&zs) != Z_OK) throw std::runtime_error("zlib inflateReset failed");
     zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(src));
     zs.avail_in = static_cast<uInt>(n);
-    size_t cap = std::max<size_t>(n * 3, 256);
+    size_t cap = init_cap;
     out.resize(cap);
     size_t total = 0;
     while (true) {
         if (total == out.size()) {
-            cap = out.size() * 2;
+            if (out.size() >= MAX_INFLATE_BYTES) throw std::runtime_error("zlib payload exceeds maximum size");
+            cap = (out.size() <= MAX_INFLATE_BYTES / 2) ? (out.size() * 2) : MAX_INFLATE_BYTES;
             out.resize(cap);
         }
         zs.next_out = reinterpret_cast<Bytef*>(out.data() + total);
@@ -818,17 +981,33 @@ static void normalize_arrays_cpp(std::vector<double>& mz, std::vector<double>& i
     }
     if (ok) return;
 
+    bool has_zero_mz = false;
     for (size_t i = 0; i < n; ++i) {
         if (!std::isfinite(mz[i]) || !std::isfinite(intensity[i]))
             throw std::runtime_error("Non-finite m/z or intensity");
-        if (mz[i] <= 0.0 || (!profile && intensity[i] < 0.0))
+        // Exact (mz == 0.0, intensity == 0.0) entries are dummy empty-scan placeholders
+        // emitted by some vendor/ProteoWizard converters (e.g. Agilent Q-TOF empty MS2).
+        if (mz[i] < 0.0 || (mz[i] == 0.0 && intensity[i] != 0.0) || (!profile && intensity[i] < 0.0))
             throw std::runtime_error("m/z must be positive and intensity must be nonnegative");
+        if (mz[i] == 0.0) has_zero_mz = true;
         if (profile && intensity[i] < 0.0) intensity[i] = 0.0;
     }
     if (!profile) {
         size_t w = 0;
         for (size_t i = 0; i < n; ++i) {
             if (intensity[i] > 0.0) {
+                mz[w] = mz[i];
+                intensity[w] = intensity[i];
+                ++w;
+            }
+        }
+        mz.resize(w);
+        intensity.resize(w);
+        n = w;
+    } else if (has_zero_mz) {
+        size_t w = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (mz[i] > 0.0) {
                 mz[w] = mz[i];
                 intensity[w] = intensity[i];
                 ++w;
@@ -2203,8 +2382,8 @@ struct AcqTracker {
                 double lo = valid[0] - (scan.has_lower ? scan.lower : w * 0.5);
                 double hi = valid[0] + (scan.has_upper ? scan.upper : w * 0.5);
                 if (lo >= 0.0 && hi > lo) {
-                    WinPair wp{static_cast<int64_t>(std::llround(lo * 100.0)),
-                               static_cast<int64_t>(std::llround(hi * 100.0))};
+                    WinPair wp{static_cast<int64_t>(std::llrint(lo * 100.0)),
+                               static_cast<int64_t>(std::llrint(hi * 100.0))};
                     auto it = ms1_ranges.find(scan.polarity);
                     if (it != ms1_ranges.end()) {
                         double slo = it->second.first, shi = it->second.second;
@@ -2546,6 +2725,9 @@ struct RawSpectrumJob {
     bool has_charge = false;
     std::string precursor_ref;
     double isolation_width = std::numeric_limits<double>::quiet_NaN();
+    double isolation_target_mz = std::numeric_limits<double>::quiet_NaN();
+    double isolation_lower_offset = std::numeric_limits<double>::quiet_NaN();
+    double isolation_upper_offset = std::numeric_limits<double>::quiet_NaN();
     // Binary payloads
     std::vector<RawBinaryArray> arrays;  // mzML: up to 2; mzXML: 1 interleaved
     bool mzxml_has_peaks = false;
@@ -2573,7 +2755,9 @@ struct RawSpectrumJob {
     std::vector<double> pilot_flags;
     std::vector<int64_t> pilot_counts;
     double fragment_intensity = std::numeric_limits<double>::quiet_NaN();
+    double clean_fragment_intensity = std::numeric_limits<double>::quiet_NaN();
     int32_t peak_count = -1;
+    int32_t informative_peak_count = -1;
     bool has_decoded_peaks = false;
     std::string error;
 };
@@ -2588,12 +2772,21 @@ struct DecodeWorkerState {
     std::vector<double> tmp_mz, tmp_y, tmp_thr, tmp_km, tmp_ky;
     std::vector<double> tmp_est_thr, tmp_est_sc, tmp_kmz, tmp_kthr, tmp_vbuf;
     std::vector<size_t> tmp_keep, tmp_sel_idx, tmp_cuts;
+    void* ld_decomp = nullptr;
 
     DecodeWorkerState() {
         if (inflateInit(&zs) != Z_OK) throw std::runtime_error("zlib inflateInit failed");
         zs_init = true;
+        const auto& ld = LibdeflateAPI::get();
+        if (ld.available) {
+            ld_decomp = ld.alloc_decompressor();
+        }
     }
     ~DecodeWorkerState() {
+        if (ld_decomp) {
+            LibdeflateAPI::get().free_decompressor(ld_decomp);
+            ld_decomp = nullptr;
+        }
         if (zs_init) inflateEnd(&zs);
     }
     DecodeWorkerState(const DecodeWorkerState&) = delete;
@@ -2617,8 +2810,10 @@ struct DecodeWorkerState {
           tmp_vbuf(std::move(o.tmp_vbuf)),
           tmp_keep(std::move(o.tmp_keep)),
           tmp_sel_idx(std::move(o.tmp_sel_idx)),
-          tmp_cuts(std::move(o.tmp_cuts)) {
+          tmp_cuts(std::move(o.tmp_cuts)),
+          ld_decomp(o.ld_decomp) {
         o.zs_init = false;
+        o.ld_decomp = nullptr;
     }
 
     void trim_oversized() {
@@ -2671,7 +2866,14 @@ static void decode_one_job(RawSpectrumJob& job, const ReadOptions& opts, DecodeW
                 const uint8_t* raw = b64_buf.data();
                 size_t raw_n = b64_buf.size();
                 if (arr.comp == 1 || (arr.numpress != 0 && arr.numpress_zlib)) {
-                    zlib_inflate_reuse(zs, raw, raw_n, z_buf);
+                    size_t exp_b = 0;
+                    if (arr.numpress == 0 && (arr.bits == 32 || arr.bits == 64) && job.expected_len > 0) {
+                        size_t elem_b = static_cast<size_t>(arr.bits / 8);
+                        if (static_cast<uint64_t>(job.expected_len) <= std::numeric_limits<size_t>::max() / elem_b) {
+                            exp_b = static_cast<size_t>(job.expected_len) * elem_b;
+                        }
+                    }
+                    zlib_inflate_reuse(zs, ws.ld_decomp, raw, raw_n, exp_b, z_buf);
                     raw = z_buf.data();
                     raw_n = z_buf.size();
                 }
@@ -2717,13 +2919,16 @@ static void decode_one_job(RawSpectrumJob& job, const ReadOptions& opts, DecodeW
                         throw std::runtime_error("Invalid base64 mzXML peaks");
                     const uint8_t* raw = b64_buf.data();
                     size_t raw_n = b64_buf.size();
+                    size_t stride = (arr.bits == 32) ? 4 : 8;
+                    if (static_cast<uint64_t>(job.expected_len) > std::numeric_limits<size_t>::max() / (2 * stride))
+                        throw std::runtime_error("mzXML peaksCount overflow");
+                    size_t expected_total_bytes = static_cast<size_t>(job.expected_len) * 2 * stride;
                     if (arr.comp == 1) {
-                        zlib_inflate_reuse(zs, raw, raw_n, z_buf);
+                        zlib_inflate_reuse(zs, ws.ld_decomp, raw, raw_n, expected_total_bytes, z_buf);
                         raw = z_buf.data();
                         raw_n = z_buf.size();
                     }
-                    size_t stride = (arr.bits == 32) ? 4 : 8;
-                    if (raw_n != static_cast<size_t>(job.expected_len) * 2 * stride)
+                    if (raw_n != expected_total_bytes)
                         throw std::runtime_error("mzXML binary array length does not match peaksCount");
                     size_t cnt = static_cast<size_t>(job.expected_len);
                     job.mz.resize(cnt);
@@ -2860,11 +3065,32 @@ static void decode_one_job(RawSpectrumJob& job, const ReadOptions& opts, DecodeW
                     job.mz.swap(ws.tmp_mz);
                     job.intensity.swap(ws.tmp_y);
                 }
-                double fsum = 0.0;
-                for (double v : job.intensity) fsum += v;
+                double fsum = pairwise_sum_f64(job.intensity.data(), job.intensity.size());
                 if (!std::isfinite(fsum)) throw std::runtime_error("MS2 summed fragment intensity overflow");
                 job.fragment_intensity = fsum;
                 job.peak_count = static_cast<int32_t>(job.mz.size());
+                {
+                    bool has_cut = std::isfinite(job.precursor_mz) && job.precursor_mz > 0.0;
+                    double cut = has_cut ? (job.precursor_mz - 1.6) : std::numeric_limits<double>::infinity();
+                    ws.tmp_y.clear();
+                    double cmax = 0.0;
+                    for (size_t i = 0; i < job.mz.size(); ++i) {
+                        if (job.mz[i] < cut && job.intensity[i] > 0.0) {
+                            ws.tmp_y.push_back(job.intensity[i]);
+                            if (job.intensity[i] > cmax) cmax = job.intensity[i];
+                        }
+                    }
+                    double csum = ws.tmp_y.empty() ? 0.0 : pairwise_sum_f64(ws.tmp_y.data(), ws.tmp_y.size());
+                    int32_t icnt = 0;
+                    if (cmax > 0.0) {
+                        double fl = 0.01 * cmax;
+                        for (double vy : ws.tmp_y) {
+                            if (vy >= fl) ++icnt;
+                        }
+                    }
+                    job.clean_fragment_intensity = csum;
+                    job.informative_peak_count = icnt;
+                }
                 if (!opts.retain_ms2_peaks) {
                     std::vector<double>().swap(job.mz);
                     std::vector<double>().swap(job.intensity);
@@ -2900,12 +3126,33 @@ static void decode_one_job(RawSpectrumJob& job, const ReadOptions& opts, DecodeW
                     job.has_decoded_peaks = true;
                 }
             } else {
-                double fsum = 0.0;
-                for (double v : job.intensity) fsum += v;
+                double fsum = pairwise_sum_f64(job.intensity.data(), job.intensity.size());
                 if (!std::isfinite(fsum)) throw std::runtime_error("MS2 summed fragment intensity overflow");
                 job.fragment_intensity = fsum;
                 if (opts.decode_ms2) {
                     job.peak_count = static_cast<int32_t>(job.mz.size());
+                    {
+                        bool has_cut = std::isfinite(job.precursor_mz) && job.precursor_mz > 0.0;
+                        double cut = has_cut ? (job.precursor_mz - 1.6) : std::numeric_limits<double>::infinity();
+                        ws.tmp_y.clear();
+                        double cmax = 0.0;
+                        for (size_t i = 0; i < job.mz.size(); ++i) {
+                            if (job.mz[i] < cut && job.intensity[i] > 0.0) {
+                                ws.tmp_y.push_back(job.intensity[i]);
+                                if (job.intensity[i] > cmax) cmax = job.intensity[i];
+                            }
+                        }
+                        double csum = ws.tmp_y.empty() ? 0.0 : pairwise_sum_f64(ws.tmp_y.data(), ws.tmp_y.size());
+                        int32_t icnt = 0;
+                        if (cmax > 0.0) {
+                            double fl = 0.01 * cmax;
+                            for (double vy : ws.tmp_y) {
+                                if (vy >= fl) ++icnt;
+                            }
+                        }
+                        job.clean_fragment_intensity = csum;
+                        job.informative_peak_count = icnt;
+                    }
                     if (opts.retain_ms2_peaks) {
                         job.has_decoded_peaks = true;
                     } else {
@@ -3521,8 +3768,9 @@ static std::unique_ptr<DecodedFile> read_file_core(
 
     if (out_acq_complete) *out_acq_complete = true;
 
-    // Detectors & IM frame buffers
+    // Detectors & IM frame buffers (preserve Python dict insertion order across polarities)
     std::unordered_map<int8_t, IMFrameBufCpp> im_frames;
+    std::vector<int8_t> im_pol_order;
     std::unordered_map<int8_t, std::vector<EmittedItem>> deferred_ms2;
     ProfileDetectorCpp unlabelled_det;
     unlabelled_det.is_im_mode = false;
@@ -3532,6 +3780,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
     im_det.active = opts.im_collapse;
 
     int32_t last_ms1_pos = -1, last_ms1_neg = -1, last_ms1_unk = -1;
+    size_t next_cursor_pos = 0, next_cursor_neg = 0, next_cursor_unk = 0;
 
     // Batch parallel decode queue + persistent worker pool
     const int pool_threads = std::max(1, opts.decode_threads);
@@ -3618,10 +3867,29 @@ static std::unique_ptr<DecodedFile> read_file_core(
         } else {
             if (!std::isfinite(it.rt) || it.rt < 0.0)
                 throw std::runtime_error("Invalid retention time in scan " + it.native_id);
+            // Drop empty zero-RT MS1 placeholder scans emitted mid-run by some
+            // vendor converters (e.g. Shimadzu LCMS-IT-TOF).
+            int32_t prev_same_pol =
+                (it.polarity == POL_POSITIVE) ? last_ms1_pos :
+                ((it.polarity == POL_NEGATIVE) ? last_ms1_neg : last_ms1_unk);
+            if (prev_same_pol >= 0 && it.rt == 0.0 && it.mz.empty() &&
+                (!it.raw_dropped || it.raw_point_count == 0)) {
+                return;
+            }
             int32_t cur_idx = static_cast<int32_t>(out->ms1.n_scans());
-            if (it.polarity == POL_POSITIVE) last_ms1_pos = cur_idx;
-            else if (it.polarity == POL_NEGATIVE) last_ms1_neg = cur_idx;
-            else last_ms1_unk = cur_idx;
+            if (it.polarity == POL_POSITIVE) {
+                last_ms1_pos = cur_idx;
+                for (size_t k = next_cursor_pos; k < out->ms2.size(); ++k) out->ms2[k].next_ms1_pos = cur_idx;
+                next_cursor_pos = out->ms2.size();
+            } else if (it.polarity == POL_NEGATIVE) {
+                last_ms1_neg = cur_idx;
+                for (size_t k = next_cursor_neg; k < out->ms2.size(); ++k) out->ms2[k].next_ms1_neg = cur_idx;
+                next_cursor_neg = out->ms2.size();
+            } else {
+                last_ms1_unk = cur_idx;
+                for (size_t k = next_cursor_unk; k < out->ms2.size(); ++k) out->ms2[k].next_ms1_unk = cur_idx;
+                next_cursor_unk = out->ms2.size();
+            }
             out->ms1.append_scan(
                 it.mz.data(), it.intensity.data(), it.mz.size(),
                 it.rt, it.polarity, it.centroided, it.spec_idx,
@@ -3706,6 +3974,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
         if (it != im_frames.end()) {
             EmittedItem collapsed = it->second.collapse();
             im_frames.erase(it);
+            im_pol_order.erase(std::remove(im_pol_order.begin(), im_pol_order.end(), pol), im_pol_order.end());
             push_detectors(std::move(collapsed));
             auto dit = deferred_ms2.find(pol);
             if (dit != deferred_ms2.end()) {
@@ -3717,8 +3986,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
     };
 
     auto flush_all_im = [&]() {
-        std::vector<int8_t> pols;
-        for (const auto& kv : im_frames) pols.push_back(kv.first);
+        std::vector<int8_t> pols = im_pol_order;
         for (int8_t pol : pols) flush_im_pol(pol);
     };
 
@@ -3730,16 +3998,22 @@ static std::unique_ptr<DecodedFile> read_file_core(
             return;
         }
         int nthreads = std::max(1, std::min<int>(pool_threads, static_cast<int>(batch.size())));
-        if (nthreads == 1) {
+        // Avoid thread wake overhead on tiny MS2 batches (< 64 KB total payload)
+        if (nthreads == 1 || batch_payload_bytes < 65536) {
             for (auto& job : batch) decode_one_job(job, opts, worker_states[0]);
         } else {
+            size_t avg_bytes = batch_payload_bytes / std::max<size_t>(1, batch.size());
+            size_t chunk = (avg_bytes < 4096) ? std::max<size_t>(1, std::min<size_t>(16, batch.size() / static_cast<size_t>(nthreads * 2))) : 1;
             std::atomic<size_t> next_idx{0};
             decode_pool.run(nthreads, [&](int wid) {
                 auto& ws = worker_states[static_cast<size_t>(wid)];
                 while (true) {
-                    size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= batch.size()) break;
-                    decode_one_job(batch[idx], opts, ws);
+                    size_t i0 = next_idx.fetch_add(chunk, std::memory_order_relaxed);
+                    if (i0 >= batch.size()) break;
+                    size_t i1 = std::min(batch.size(), i0 + chunk);
+                    for (size_t idx = i0; idx < i1; ++idx) {
+                        decode_one_job(batch[idx], opts, ws);
+                    }
                 }
             });
         }
@@ -3768,11 +4042,16 @@ static std::unique_ptr<DecodedFile> read_file_core(
                     r.has_charge = job.has_charge;
                     r.precursor_ref = std::move(job.precursor_ref);
                     r.isolation_width = job.isolation_width;
+                    r.isolation_target_mz = job.isolation_target_mz;
+                    r.isolation_lower_offset = job.isolation_lower_offset;
+                    r.isolation_upper_offset = job.isolation_upper_offset;
                     r.precursor_count = job.precursor_count;
                     r.precursor_mz_source = job.precursor_mz_source;
                     r.centroided = job.mode;
                     r.fragment_intensity = job.fragment_intensity;
+                    r.clean_fragment_intensity = job.clean_fragment_intensity;
                     r.peak_count = job.peak_count;
+                    r.informative_peak_count = job.informative_peak_count;
                     r.has_peaks = job.has_decoded_peaks;
 
                     if (im_frames.empty()) {
@@ -3853,6 +4132,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
                         } else {
                             if (fit != im_frames.end()) flush_im_pol(it.polarity);
                             im_frames[it.polarity].init(it);
+                            im_pol_order.push_back(it.polarity);
                         }
                     } else {
                         if (im_frames.count(it.polarity)) flush_im_pol(it.polarity);
@@ -3935,7 +4215,12 @@ static std::unique_ptr<DecodedFile> read_file_core(
             int64_t lv = 0;
             if (!parse_int64_strict(st.raw_level, lv)) throw std::runtime_error("Invalid mzXML msLevel");
             is_lv2 = (lv == 2);
+            if (lv == 1 && !opts.include_ms1) return;
             if (lv == 2 && !effective_include_ms2) return;
+            if (lv == 2 && !opts.ms2_index_filter.empty() &&
+                opts.ms2_index_filter.find(st.spec_idx) == opts.ms2_index_filter.end()) {
+                return;
+            }
             if (lv != 1 && lv != 2) return;
             if (lv == 2) {
                 any_ms2_seen = true;
@@ -4008,6 +4293,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
                     if (!pr.charge.empty()) {
                         int64_t ch = 0;
                         if (!parse_int64_strict(pr.charge, ch)) throw std::runtime_error("Invalid precursorCharge");
+                        ch = std::max<int64_t>(std::numeric_limits<int32_t>::min() + 1, std::min<int64_t>(std::numeric_limits<int32_t>::max(), ch));
                         job.precursor_charge = static_cast<int32_t>(ch);
                         job.has_charge = true;
                     }
@@ -4063,7 +4349,12 @@ static std::unique_ptr<DecodedFile> read_file_core(
             int64_t lv = 0;
             if (!parse_int64_strict(sp_cv.val("MS:1000511"), lv)) throw std::runtime_error("Invalid MS level");
             is_lv2 = (lv == 2);
+            if (lv == 1 && !opts.include_ms1) return;
             if (lv == 2 && !effective_include_ms2) return;
+            if (lv == 2 && !opts.ms2_index_filter.empty() &&
+                opts.ms2_index_filter.find(sidx) == opts.ms2_index_filter.end()) {
+                return;
+            }
             if (lv != 1 && lv != 2) return;
             if (lv == 2) {
                 any_ms2_seen = true;
@@ -4129,21 +4420,23 @@ static std::unique_ptr<DecodedFile> read_file_core(
                 job.precursor_count = std::max(sp_precursor_count, sp_selected_ion_count);
                 if (job.precursor_count == 1) {
                     job.precursor_ref = std::move(sp_prec_ref);
-                    double lo = 0.0, hi = 0.0; bool hlo = false, hhi = false;
+                    double lo = 0.0, hi = 0.0, iso_tgt = 0.0;
+                    bool hlo = false, hhi = false, h_iso_tgt = false;
                     if (sp_iso_cv.has("MS:1000828")) optional_number(sp_iso_cv.val("MS:1000828"), false, true, lo, hlo);
                     if (sp_iso_cv.has("MS:1000829")) optional_number(sp_iso_cv.val("MS:1000829"), false, true, hi, hhi);
+                    if (sp_iso_cv.has("MS:1000827")) optional_number(sp_iso_cv.val("MS:1000827"), true, true, iso_tgt, h_iso_tgt);
+                    if (hlo) job.isolation_lower_offset = lo;
+                    if (hhi) job.isolation_upper_offset = hi;
+                    if (h_iso_tgt) job.isolation_target_mz = iso_tgt;
                     if (hlo && hhi) job.isolation_width = lo + hi;
                     double pmz = 0.0; bool hpmz = false;
                     if (sp_sel_cv.has("MS:1000744")) optional_number(sp_sel_cv.val("MS:1000744"), true, true, pmz, hpmz);
                     if (hpmz) {
                         job.precursor_mz = pmz;
                         job.precursor_mz_source = 1;
-                    } else if (std::isfinite(job.isolation_width) && sp_iso_cv.has("MS:1000827")) {
-                        optional_number(sp_iso_cv.val("MS:1000827"), true, true, pmz, hpmz);
-                        if (hpmz) {
-                            job.precursor_mz = pmz;
-                            job.precursor_mz_source = 2;
-                        }
+                    } else if (std::isfinite(job.isolation_width) && h_iso_tgt) {
+                        job.precursor_mz = iso_tgt;
+                        job.precursor_mz_source = 2;
                     }
                     double pint = 0.0; bool hpint = false;
                     if (sp_sel_cv.has("MS:1000042")) optional_number(sp_sel_cv.val("MS:1000042"), false, true, pint, hpint);
@@ -4153,6 +4446,7 @@ static std::unique_ptr<DecodedFile> read_file_core(
                         if (!chs.empty()) {
                             int64_t ch = 0;
                             if (!parse_int64_strict(chs, ch)) throw std::runtime_error("Invalid precursor charge");
+                            ch = std::max<int64_t>(std::numeric_limits<int32_t>::min() + 1, std::min<int64_t>(std::numeric_limits<int32_t>::max(), ch));
                             job.precursor_charge = static_cast<int32_t>(ch);
                             job.has_charge = true;
                         }
@@ -4267,7 +4561,10 @@ static std::unique_ptr<DecodedFile> read_file_core(
                                 bool has_lv = sp_cv.has("MS:1000511") && parse_int64_strict(sp_cv.val("MS:1000511"), lv);
                                 bool non_ms = sp_cv.has("MS:1000804") || sp_cv.has("MS:1000805") || sp_cv.has("MS:1000806");
                                 if (!non_ms && has_lv &&
-                                    (lv == 1 || (lv == 2 && effective_include_ms2 && (opts.decode_ms2 || opts.sum_ms2)))) {
+                                    ((lv == 1 && opts.include_ms1) ||
+                                     (lv == 2 && effective_include_ms2 && (opts.decode_ms2 || opts.sum_ms2) &&
+                                      (opts.ms2_index_filter.empty() ||
+                                       opts.ms2_index_filter.find(spec_counter) != opts.ms2_index_filter.end())))) {
                                     keep_this = true;
                                 }
                             }
@@ -4495,7 +4792,12 @@ static std::unique_ptr<DecodedFile> read_file_core(
                             int64_t lv = 0;
                             if (!st.raw_level.empty() && parse_int64_strict(st.raw_level, lv)) {
                                 is_lv2 = (lv == 2);
-                                need_decode = (lv == 1 || (lv == 2 && effective_include_ms2 && (opts.decode_ms2 || opts.sum_ms2)));
+                                need_decode = (
+                                    (lv == 1 && opts.include_ms1) ||
+                                    (lv == 2 && effective_include_ms2 && (opts.decode_ms2 || opts.sum_ms2) &&
+                                     (opts.ms2_index_filter.empty() ||
+                                      opts.ms2_index_filter.find(st.spec_idx) != opts.ms2_index_filter.end()))
+                                );
                             }
                         }
                     }

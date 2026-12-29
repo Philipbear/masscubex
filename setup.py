@@ -48,6 +48,7 @@ def _extensions():
         "src/masscubex/_native_src/xml_reader.cpp",
         "src/masscubex/_native_src/core_ops.cpp",
         "src/masscubex/_native_src/ms2_grouping.cpp",
+        "src/masscubex/_native_src/study_ops.cpp",
     ]
     # Include only sources that currently exist so incremental builds work cleanly.
     sources = [s for s in sources if Path(s).exists()]
@@ -78,6 +79,7 @@ def _extensions():
         else:
             extra_compile_args.append("-pthread")
             extra_link_args.append("-pthread")
+            libraries.append("dl")
 
     return [
         Extension(

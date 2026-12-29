@@ -12,11 +12,11 @@ def test_default_quantification_and_numbered_catalog(capsys):
     assert main(["defaults"]) == 0
     config = json.loads(capsys.readouterr().out)
     assert config["quant_method"] == "peak_height"
-    assert config["include_peak_area"] is False
+    assert config["include_peak_area"] is True
     assert config["include_ion_relations"] is False
     assert config["include_apex_noise_threshold"] is False
-    assert config["include_gaussian_similarity"] is False
-    assert config["best_ms2"] == "fragment_intensity"
+    assert config["include_gaussian_similarity"] is True
+    assert config["best_ms2"] == "purity_weighted"
     assert config["associate_ms2"] is True
     assert config["auto_tune"] is True
     assert config["profile_mode"] == "centroid"
@@ -245,14 +245,14 @@ def test_cli_defaults_to_parquet_with_compact_columns(sample_file, tmp_path, cap
     result = json.loads(capsys.readouterr().out)
     assert result["output"].endswith(".parquet")
     (row,) = iter_feature_rows(result["output"])
-    assert len(row) == len(FEATURE_COLUMNS) == 26
+    assert len(row) == len(FEATURE_COLUMNS) == 30
     assert row["peak_height"] == 100
+    assert row["peak_area"] == 780
+    assert "gaussian_similarity" in row
     assert row["scan_count"] == 9
     assert {
-        "peak_area",
         "ion_relations",
         "apex_noise_threshold",
-        "gaussian_similarity",
     }.isdisjoint(row)
 
 

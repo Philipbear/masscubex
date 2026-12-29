@@ -16,18 +16,20 @@ from .features import Feature
 ALL_FIELDS = fields(Feature)
 FEATURE_FIELDS = [f for f in ALL_FIELDS if f.metadata.get("tsv", True)]
 OPTIONAL_COLUMNS = ("peak_area", "ion_relations", "apex_noise_threshold", "gaussian_similarity")
+_DEFAULT_INCLUDED_OPTIONAL = frozenset({"peak_area", "gaussian_similarity"})
 
 
 def feature_columns(config=None):
     """Resolve a per-file layout without changing shared writer state.
 
-    Keep the chosen quantification column. Peak area can also be requested
-    alongside height; detailed grouping evidence and diagnostics are opt-in.
+    Keep the chosen quantification column; ``peak_area`` and
+    ``gaussian_similarity`` are included by default and can be toggled off,
+    while detailed grouping evidence and apex noise diagnostics are opt-in.
     """
     excluded = {"peak_height", *OPTIONAL_COLUMNS}
     excluded.remove(getattr(config, "quant_method", "peak_height"))
     for name in OPTIONAL_COLUMNS:
-        if getattr(config, "include_" + name, False):
+        if getattr(config, "include_" + name, name in _DEFAULT_INCLUDED_OPTIONAL):
             excluded.discard(name)
     return ["feature_id"] + [f.name for f in FEATURE_FIELDS if f.name not in excluded]
 
@@ -45,7 +47,7 @@ NESTED_COLUMNS = {
 BOOLEAN_COLUMNS = {f.name for f in FEATURE_FIELDS if bool in (get_args(f.type) or (f.type,))}
 LEGACY_BOOLEAN_COLUMNS = {f.name for f in ALL_FIELDS if bool in (get_args(f.type) or (f.type,))}
 ROW_GROUP_SIZE = 8192
-TABLE_SCHEMA_VERSION = 14
+TABLE_SCHEMA_VERSION = 16
 # Named policies avoid accidentally rounding an identifier or a new measurement
 # as though it were an intensity. Both writers use Python binary64 half-even
 # rounding, including halfway cases; the in-memory Feature is never modified.
@@ -62,6 +64,7 @@ DECIMAL_PLACES = {
     "best_ms2_precursor_mz": 5,
     "best_ms2_isolation_width": 3,
     "best_ms2_fragment_intensity": 4,
+    "best_ms2_precursor_purity": 4,
     "gaussian_similarity": 4,
 }
 RELATION_DECIMAL_PLACES = {
@@ -155,7 +158,7 @@ def _parquet_schema(columns):
     nested = {
         "ms2_scan_numbers": pa.list_(pa.int64()),
         "ms2_native_ids": pa.list_(pa.string()),
-        "ms2_spectrum_indices": pa.list_(pa.int64()),
+        "ms2_spectrum_indices": pa.list_(pa.int32()),
         "ion_relations": pa.list_(pa.struct(list(relation_fields.items()))),
     }
     schema = [pa.field("feature_id", pa.int64(), nullable=False)]

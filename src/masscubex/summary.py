@@ -294,12 +294,16 @@ def summarize_intervals(
         # genuinely bell-shaped broad/tailing metabolites and smooth multi-isomer EICs.
         if guarded and (gsim < 0.50 or noise > 6.0):
             if discarded_spans is not None:
+                # Continuous rejected traces spanning >=120s (>=30 scans) are persistent
+                # column/solvent bleed; shorter poor-shape traces stay per-peak poor_ms1_peak.
+                is_long_bleed = (float(times[-1] - times[0]) >= 120.0) and (int(count) >= 30)
                 discarded_spans.append(
                     (
                         _weighted_central_mz(mz_arr[left:right], values, apex_rel),
                         float(times[0]),
                         float(times[-1]),
                         polarity,
+                        is_long_bleed,
                     )
                 )
             continue
@@ -311,7 +315,7 @@ def summarize_intervals(
             and config.noise_estimator == "robust"
             and config.peak_shape_guard
             and config.min_scans >= 5
-            and threshold > 0.0
+            and threshold > config.min_intensity
         ):
             # Reject low/moderate-SNR flat boxcars and broken edge stubs lacking
             # bell shape (preserving detector-saturated high-SNR peaks and noiseless

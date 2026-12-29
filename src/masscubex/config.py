@@ -57,10 +57,10 @@ class Config:
     profile_min_points: int = 3
     profile_gap_factor: float = 4.0
     quant_method: str = "peak_height"
-    include_peak_area: bool = False
+    include_peak_area: bool = True
     include_ion_relations: bool = False
     include_apex_noise_threshold: bool = False
-    include_gaussian_similarity: bool = False
+    include_gaussian_similarity: bool = True
     include_tuning_representatives: bool = False
     associate_ms2: bool = True
     ms2_mz_tolerance_ppm: float = 0.0
@@ -77,7 +77,7 @@ class Config:
     gapfill_noise_fraction: float = 0.1
     precursor_max_age_seconds: float = 15.0
     gapfill_max_gap_seconds: float = 15.0
-    best_ms2: str = "fragment_intensity"
+    best_ms2: str = "purity_weighted"
     group_ions: bool = True
     group_isf: bool = True
     adduct_ids: tuple[int, ...] = DEFAULT_ADDUCT_IDS
@@ -156,8 +156,15 @@ class Config:
             raise ValueError("profile_mode must be 'centroid' or 'reject'")
         if self.quant_method not in {"peak_height", "peak_area"}:
             raise ValueError("quant_method must be peak_height or peak_area")
-        if self.best_ms2 not in {"fragment_intensity", "precursor_intensity", "apex"}:
-            raise ValueError("best_ms2 must be fragment_intensity, precursor_intensity or apex")
+        if self.best_ms2 not in {
+            "purity_weighted",
+            "fragment_intensity",
+            "precursor_intensity",
+            "apex",
+        }:
+            raise ValueError(
+                "best_ms2 must be purity_weighted, fragment_intensity, precursor_intensity or apex"
+            )
         if not isinstance(self.custom_adducts, tuple):
             raise ValueError("custom_adducts must be a tuple")
         selected_adducts(self.adduct_ids, self.custom_adducts)

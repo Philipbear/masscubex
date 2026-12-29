@@ -259,10 +259,14 @@ def test_dense_carpet_ms2_seed_prunes_one_scan_spike_and_keeps_bell(tmp_path, mo
         out = tmp_path / "dense_seed.parquet"
         process_file(src, out, config=cfg, overwrite=True)
         rows = pq.read_table(out).to_pylist()
-    # 1-scan spike at 200.5 must be pruned; real 4-scan bell at 220.5 must survive!
-    assert not any(abs(r["mz"] - 200.5) < 0.02 for r in rows)
+    # Under Scheme 1, 1-scan spike at 200.5 is retained qualitatively with
+    # ms1_quant_status="poor_ms1_peak"; real 4-scan bell at 220.5 is "gap_filled"!
+    hits_200 = [r for r in rows if abs(r["mz"] - 200.5) < 0.02]
+    assert len(hits_200) == 1 and hits_200[0]["feature_origin"] == "ms2_seeded"
+    assert hits_200[0]["ms1_quant_status"] == "poor_ms1_peak"
     hits_220 = [r for r in rows if abs(r["mz"] - 220.5) < 0.02]
     assert len(hits_220) == 1 and hits_220[0]["feature_origin"] == "ms2_seeded"
+    assert hits_220[0]["ms1_quant_status"] == "gap_filled"
     assert hits_220[0]["noise_score"] is not None
     assert hits_220[0]["fwhm_seconds"] is not None
 
@@ -1012,3 +1016,395 @@ def test_native_calib_precursor_matching_and_unwritable_tmpdir(tmp_path, monkeyp
     assert not bad_out.exists()
     assert not Path(str(bad_out) + ".lock").exists()
     assert not list(tmp_path.glob("*.partial"))
+
+
+# ---------------------------------------------------------------------------
+# 8. Scheme 1 (Qualitative MS2 Retention) & Stage 1 Audit Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_scan_is_dense_distinguishes_wide_dynamic_orbitrap_from_qtof_carpet():
+    from masscubex.noise_regions import _scan_is_dense
+
+    rng = np.random.default_rng(2026)
+    # 1. Rich Orbitrap FTMS scan: ~450 pts/100 Da with wide dynamic range (log-spread ~ 1.25) -> NOT dense carpet!
+    mz_orb = np.sort(rng.uniform(100.0, 500.0, 1800))
+    y_orb = 10.0 ** rng.uniform(3.0, 7.0, 1800)
+    assert _scan_is_dense(mz_orb, y_orb, 100.0) is False
+
+    # 2. Genuine Bruker Q-TOF shot-noise carpet: ~450 pts/100 Da with narrow log-spread (~0.30) -> dense carpet!
+    y_qtof = rng.lognormal(3.5, 0.30, 1800)
+    assert _scan_is_dense(mz_orb, y_qtof, 100.0) is True
+
+    # 3. Extreme density (>= 1500 pts/100 Da) triggers unconditionally even with wide spread
+    mz_ext = np.sort(rng.uniform(100.0, 300.0, 3200))
+    y_ext = 10.0 ** rng.uniform(2.0, 7.0, 3200)
+    assert _scan_is_dense(mz_ext, y_ext, 100.0) is True
+
+
+def test_persistent_eic_bleed_folds_multiple_ms2_triggers_into_one_feature_parity(tmp_path, monkeypatch):
+    # Persistent TFA-like solvent bleed at m/z 112.9856 spanning 200s with intermittent
+    # scan dips splitting it into multiple segments (each sitting atop persistent background)
+    # and 8 MS2 triggers across the run must fold into EXACTLY ONE ms2_seeded feature with
+    # ms1_quant_status="persistent_bleed", peak_height=None, peak_area=None, 8 MS2 scans,
+    # and rt_apex_seconds anchored to the selected best MS2 scan (strongest fragment signal).
+    spectra = []
+    sid = 1
+    ms2_rts = [20.2, 46.2, 70.2, 96.2, 120.2, 146.2, 170.2, 186.2]
+    best_target_rt = 120.2
+    for s in range(100):
+        rt = float(s * 2.0)
+        # Drop out briefly every 15 scans so ROI builder produces multiple segments sitting on
+        # persistent ~40k same-m/z background, triggering eic_bleed_flags across the whole run.
+        mzs = [90.0]
+        ys = [100.0]
+        if s % 15 != 0:
+            mzs.append(112.9856)
+            ys.append(float(40000.0 + 3000.0 * np.sin(s * 0.4)))
+        # Add a real narrow metabolite peak at m/z 250.1000 around RT 60s
+        amp = 25000.0 * np.exp(-0.5 * ((rt - 60.0) / 3.0) ** 2)
+        if amp > 500.0:
+            mzs.append(250.1000)
+            ys.append(float(amp))
+        spectra.append(mzml_spectrum(sid, rt, mzs, ys, polarity="negative"))
+        sid += 1
+        for mrt in ms2_rts:
+            if abs((rt + 0.2) - mrt) < 0.05:
+                # Give rt=120.2 the strongest clean fragment signal so it is selected as best MS2
+                f_int = [50000.0, 30000.0] if abs(mrt - best_target_rt) < 0.05 else [500.0, 300.0]
+                spectra.append(
+                    mzml_spectrum(
+                        sid,
+                        mrt,
+                        [68.995, 95.012],
+                        f_int,
+                        level=2,
+                        polarity="negative",
+                        precursor=precursor_mzml(112.9856, width=1.0),
+                    )
+                )
+                sid += 1
+
+    src = write_mzml(tmp_path / "tfa_bleed.mzML", spectra)
+    cfg = Config(auto_tune=False, noise_mode="adaptive", noise_estimator="robust", min_intensity=500.0)
+    if native_available():
+        rows, meta = _run_parity(src, tmp_path / "tfa_bleed", cfg, monkeypatch=monkeypatch)
+    else:
+        out = tmp_path / "tfa_bleed.parquet"
+        process_file(src, out, config=cfg, overwrite=True)
+        rows = pq.read_table(out).to_pylist()
+        meta = json.loads(Path(str(out) + ".json").read_text())
+
+    bleed_rows = [r for r in rows if abs(r["mz"] - 112.9856) < 0.01]
+    assert len(bleed_rows) == 1
+    br = bleed_rows[0]
+    assert br["feature_origin"] == "ms2_seeded"
+    assert br["ms1_quant_status"] == "persistent_bleed"
+    assert br["gapfill_status"] == "persistent_bleed"
+    assert br["peak_height"] is None and br["peak_area"] is None
+    assert len(br["ms2_scan_numbers"] or []) == 8
+    assert br["rt_apex_seconds"] == pytest.approx(best_target_rt, abs=1e-4)
+    assert br["rt_start_seconds"] == pytest.approx(min(ms2_rts), abs=1e-4)
+    assert br["rt_end_seconds"] == pytest.approx(max(ms2_rts), abs=1e-4)
+    assert meta["ms2_assigned"] == 8 and meta["ms2_unassigned"] == 0
+
+
+def test_negative_signed_precursor_charge_pif_and_stage2_grouping_fallback_parity(tmp_path, monkeypatch):
+    # 1. Negative-mode MS2 with signed precursor charge (-2) must compute valid PIF with C++==Python parity
+    # 2. Stage 2 adduct grouping must skip a closer-RT uncorrelated feature and match the slightly
+    #    farther-RT truly correlated [M+Cl]- partner!
+    spectra = []
+    sid = 1
+    m0 = 300.1000
+    m_cl = m0 + 35.976678  # [M+Cl]- delta from [M-H]- (in default single-file ADDUCTS_NEGATIVE)
+    for s in range(40):
+        rt = float(s * 1.0)
+        # Main ion [M-H]- peaks at RT=20.0; its [M+Cl]- partner has identical shape at RT=20.4;
+        # an uncorrelated decoy sits closer in RT at 20.1 with an anti-correlated/broad shape.
+        y_main = 10000.0 * np.exp(-0.5 * ((rt - 20.0) / 2.0) ** 2)
+        y_partner = 3000.0 * np.exp(-0.5 * ((rt - 20.4) / 2.0) ** 2)
+        y_decoy = 2000.0 * (
+            np.exp(-0.5 * ((rt - 14.0) / 1.5) ** 2)
+            + np.exp(-0.5 * ((rt - 20.1) / 4.5) ** 2)
+            + np.exp(-0.5 * ((rt - 26.0) / 1.5) ** 2)
+        )
+        mzs, ys = [], []
+        if y_main > 50.0:
+            mzs.append(m0)
+            ys.append(float(y_main))
+        if y_partner > 50.0:
+            mzs.append(m_cl)
+            ys.append(float(y_partner))
+        if y_decoy > 50.0:
+            # Sits closer in RT (20.1 vs 20.4) and within group_mz_tolerance_da=0.005 of m_cl,
+            # while separated beyond mz_tolerance_da=0.001 so it stays a distinct ROI;
+            # uncorrelated shape ensures Stage 2 grouping skips it and pairs m_cl!
+            mzs.append(m_cl + 0.003)
+            ys.append(float(y_decoy))
+        if not mzs:
+            mzs, ys = [120.0], [100.0]
+        ord_ = np.argsort(mzs)
+        spectra.append(
+            mzml_spectrum(sid, rt, np.array(mzs)[ord_], np.array(ys)[ord_], polarity="negative")
+        )
+        sid += 1
+        if s == 20:
+            # MS2 with signed negative charge state (-2) in cvParam
+            prec_neg2 = (
+                "<precursorList count='1'><precursor><isolationWindow>"
+                f"<cvParam accession='MS:1000827' value='{m0}'/>"
+                "<cvParam accession='MS:1000828' value='0.5'/>"
+                "<cvParam accession='MS:1000829' value='0.5'/>"
+                "</isolationWindow><selectedIonList count='1'><selectedIon>"
+                f"<cvParam accession='MS:1000744' value='{m0}'/>"
+                "<cvParam accession='MS:1000041' value='-2'/>"
+                "</selectedIon></selectedIonList></precursor></precursorList>"
+            )
+            spectra.append(
+                mzml_spectrum(
+                    sid,
+                    rt + 0.1,
+                    [100.0, 180.0],
+                    [2000.0, 4000.0],
+                    level=2,
+                    polarity="negative",
+                    precursor=prec_neg2,
+                )
+            )
+            sid += 1
+
+    src = write_mzml(tmp_path / "neg_pif.mzML", spectra)
+    cfg = Config(
+        auto_tune=False,
+        noise_mode="none",
+        min_intensity=200.0,
+        mz_tolerance_da=0.001,
+        mz_tolerance_ppm=0.0,
+        group_mz_tolerance_da=0.005,
+        group_eic_mz_tolerance_da=0.001,
+        group_ions=True,
+    )
+    if native_available():
+        rows, _ = _run_parity(src, tmp_path / "neg_pif", cfg, monkeypatch=monkeypatch)
+    else:
+        out = tmp_path / "neg_pif.parquet"
+        process_file(src, out, config=cfg, overwrite=True)
+        rows = pq.read_table(out).to_pylist()
+    r0 = [r for r in rows if abs(r["mz"] - m0) < 0.001][0]
+    r_partner = [r for r in rows if abs(r["mz"] - m_cl) < 0.0008][0]
+    assert r0["best_ms2_precursor_purity"] is not None
+    assert 0.9 <= r0["best_ms2_precursor_purity"] <= 1.0
+    assert r_partner["group_id"] is not None
+    assert r_partner["group_id"] == r0["group_id"]
+
+
+def test_mass_region_lookup_radius_inclusive_upper_bound():
+    from masscubex.config import Config, MassRegion
+    from masscubex.mass_tolerance import mass_radius
+
+    cfg = Config(
+        mz_tolerance_da=0.05,
+        mz_tolerance_ppm=50.0,
+        mass_regions=(
+            MassRegion(0.0, 500.0, 0.002, 5.0, 0.004, 10.0, 0.004, 10.0),
+            MassRegion(500.0, 1000.0, 0.008, 12.0, 0.010, 15.0, 0.010, 15.0),
+        ),
+    )
+    # Exactly at 1000.0 (upper bound of last finite MassRegion) must match region 1, NOT fall through!
+    assert mass_radius(1000.0, cfg, "ms1") == pytest.approx(0.012, abs=1e-12)
+    assert mass_radius(1000.0, cfg, "ms2") == pytest.approx(0.015, abs=1e-12)
+
+
+def test_non_utf8_latin1_xml_metadata_does_not_crash_native(tmp_path):
+    from masscubex.acquisition import inspect_acquisition
+
+    # ISO-8859-1 mzML with non-UTF-8 bytes (0xb5 = 'µ', 0xae = '®') in instrument model & native_id
+    spectra = [
+        mzml_spectrum(i + 1, float(i * 1.0), [250.1], [float(1000.0 * np.exp(-0.5 * ((i - 5.0) / 1.5) ** 2))])
+        for i in range(12)
+    ]
+    xml_str = (
+        '<?xml version="1.0" encoding="ISO-8859-1"?>'
+        '<mzML xmlns="http://psi.hupo.org/ms/mzml">'
+        "<instrumentConfigurationList><instrumentConfiguration id='IC1'>"
+        '<cvParam cvRef="MS" accession="MS:1000031" name="Vendor\xb5Model\xae" value=""/>'
+        "</instrumentConfiguration></instrumentConfigurationList>"
+        "<run><spectrumList>" + "".join(spectra) + "</spectrumList></run></mzML>"
+    )
+    src = tmp_path / "latin1.mzML"
+    src.write_bytes(xml_str.encode("latin-1"))
+    acq = inspect_acquisition(src)
+    assert acq.spectra_inspected >= 1
+    out = tmp_path / "latin1.parquet"
+    res = process_file(src, out, config=Config(auto_tune=False, noise_mode="none", min_intensity=50.0))
+    assert res.features >= 1
+
+
+def test_ambiguous_polarity_ms2_no_cross_polarity_bleed_or_pif_leak_parity(tmp_path, monkeypatch):
+    # Polarity-switching run with positive-only persistent bleed at m/z 112.9856 and clean negative MS1.
+    # An unknown-polarity MS2 at m/z 112.9856 MUST stay ambiguous_polarity (not fold into positive
+    # persistent_bleed and not leak a fabricated cross-polarity precursor_purity)!
+    spectra = []
+    sid = 1
+    for s in range(100):
+        rt = float(s * 2.0)
+        mzs_p = [90.0]
+        ys_p = [100.0]
+        if s % 15 != 0:
+            mzs_p.append(112.9856)
+            ys_p.append(float(40000.0 + 3000.0 * np.sin(s * 0.4)))
+        spectra.append(mzml_spectrum(sid, rt, mzs_p, ys_p, polarity="positive"))
+        sid += 1
+        spectra.append(mzml_spectrum(sid, rt + 0.5, [200.1], [500.0], polarity="negative"))
+        sid += 1
+        if s == 30:
+            # No polarity cvParam -> polarity="unknown"
+            sp2 = mzml_spectrum(
+                sid,
+                rt + 0.2,
+                [68.995, 95.012],
+                [5000.0, 3000.0],
+                level=2,
+                polarity=None,
+                precursor=precursor_mzml(112.9856, width=1.0),
+            )
+            spectra.append(sp2)
+            sid += 1
+    src = write_mzml(tmp_path / "ambig_bleed.mzML", spectra)
+    cfg = Config(auto_tune=False, noise_mode="adaptive", noise_estimator="robust", min_intensity=500.0)
+    if native_available():
+        rows, _ = _run_parity(src, tmp_path / "ambig_bleed", cfg, monkeypatch=monkeypatch)
+    else:
+        out = tmp_path / "ambig_bleed.parquet"
+        process_file(src, out, config=cfg, overwrite=True)
+        rows = pq.read_table(out).to_pylist()
+    unk_rows = [r for r in rows if abs(r["mz"] - 112.9856) < 0.01 and r["feature_origin"] == "ms2_seeded"]
+    assert len(unk_rows) == 1
+    assert unk_rows[0]["ms1_quant_status"] == "ambiguous_polarity"
+    assert unk_rows[0]["best_ms2_precursor_purity"] is None
+
+
+def test_corrupt_huge_default_array_length_rejected_without_oom(tmp_path):
+    import base64
+    import zlib
+
+    # Tiny valid zlib payload claiming defaultArrayLength=1_000_000_000 must NOT allocate 8 GB!
+    tiny_z = base64.b64encode(zlib.compress(np.array([100.0], dtype="<f8").tobytes())).decode("ascii")
+    xml = (
+        '<mzML xmlns="http://psi.hupo.org/ms/mzml"><run><spectrumList>'
+        '<spectrum index="0" id="scan=1" defaultArrayLength="1000000000">'
+        '<cvParam accession="MS:1000511" value="1"/>'
+        '<cvParam accession="MS:1000127" value=""/>'
+        '<cvParam accession="MS:1000130" value=""/>'
+        '<scanList count="1"><scan><cvParam accession="MS:1000016" value="1.0" unitAccession="UO:0000010"/></scan></scanList>'
+        '<binaryDataArrayList count="2">'
+        '<binaryDataArray><cvParam accession="MS:1000514" value=""/><cvParam accession="MS:1000523" value=""/>'
+        f'<cvParam accession="MS:1000574" value=""/><binary>{tiny_z}</binary></binaryDataArray>'
+        '<binaryDataArray><cvParam accession="MS:1000515" value=""/><cvParam accession="MS:1000523" value=""/>'
+        f'<cvParam accession="MS:1000574" value=""/><binary>{tiny_z}</binary></binaryDataArray>'
+        "</binaryDataArrayList></spectrum></spectrumList></run></mzML>"
+    )
+    src = tmp_path / "huge_len.mzML"
+    src.write_text(xml, encoding="utf-8")
+    with pytest.raises((ValueError, RuntimeError)):
+        process_file(src, tmp_path / "huge_len.parquet", config=Config(auto_tune=False))
+
+
+def test_zero_mz_zero_intensity_empty_scan_placeholder_parity(tmp_path, monkeypatch):
+    # Real Agilent Q-TOF / ProteoWizard mzML exports encode empty MS2 scans as a single
+    # (mz=0.0, intensity=0.0) sentinel pair. Must normalize cleanly to empty spectra in both
+    # C++17 and pure-Python, while still rejecting (0.0, >0) and (<0, 0.0).
+    spectra = []
+    sid = 1
+    for i in range(12):
+        rt = float(i * 1.0)
+        amp = float(5000.0 * np.exp(-0.5 * ((i - 5.0) / 1.5) ** 2))
+        spectra.append(mzml_spectrum(sid, rt, [250.1], [amp], polarity="positive"))
+        sid += 1
+        if i == 5:
+            # Dummy empty MS2 scans with (mz=0.0, intensity=0.0) (matched + unmatched)
+            spectra.append(
+                mzml_spectrum(
+                    sid,
+                    rt + 0.1,
+                    [0.0],
+                    [0.0],
+                    level=2,
+                    polarity="positive",
+                    precursor=precursor_mzml(250.1, width=1.0),
+                )
+            )
+            sid += 1
+            spectra.append(
+                mzml_spectrum(
+                    sid,
+                    rt + 0.2,
+                    [0.0],
+                    [0.0],
+                    level=2,
+                    polarity="positive",
+                    precursor=precursor_mzml(333.3, width=1.0),
+                )
+            )
+            sid += 1
+    src = write_mzml(tmp_path / "agilent_zero_placeholder.mzML", spectra)
+    cfg = Config(auto_tune=False, noise_mode="none", min_intensity=50.0)
+    if native_available():
+        rows, meta = _run_parity(src, tmp_path / "zero_ph", cfg, monkeypatch=monkeypatch)
+    else:
+        out = tmp_path / "zero_ph.parquet"
+        process_file(src, out, config=cfg, overwrite=True)
+        rows = pq.read_table(out).to_pylist()
+        meta = json.loads(Path(str(out) + ".json").read_text())
+    assert len(rows) == 1
+    assert rows[0]["best_ms2_peak_count"] == 0
+    assert meta["ms2_unassigned_reasons"].get("empty_ms2_spectrum", 0) == 1
+
+    # Corrupt (mz=0.0, intensity=10.0) and (mz=-1.0, intensity=0.0) must STILL be rejected!
+    for bad_mz, bad_y, name in (([0.0], [10.0], "zero_mz_pos_int"), ([-1.0], [0.0], "neg_mz")):
+        bad_src = write_mzml(
+            tmp_path / f"{name}.mzML",
+            [mzml_spectrum(1, 1.0, bad_mz, bad_y, polarity="positive")],
+        )
+        with pytest.raises((ValueError, RuntimeError)):
+            process_file(bad_src, tmp_path / f"{name}.parquet", config=cfg)
+
+
+def test_shimadzu_empty_zero_rt_ms1_placeholder_skipped_parity(tmp_path, monkeypatch):
+    # Real Shimadzu LCMS-IT-TOF exports encode empty MS1 frames mid-run with rt=0.0.
+    # Empty rt=0.0 scans after a prior same-polarity MS1 must be skipped cleanly in
+    # both C++17 and pure-Python, while non-empty backward rt=0.0 scans MUST still fail.
+    spectra = []
+    sid = 1
+    for i in range(12):
+        rt = float(i * 1.1)
+        amp = float(4000.0 * np.exp(-0.5 * ((i - 5.0) / 1.5) ** 2))
+        spectra.append(mzml_spectrum(sid, rt, [250.1], [amp], polarity="negative"))
+        sid += 1
+        if i in (3, 7):
+            spectra.append(mzml_spectrum(sid, 0.0, [], [], polarity="negative"))
+            sid += 1
+    src = write_mzml(tmp_path / "shimadzu_zero_rt.mzML", spectra)
+    cfg = Config(auto_tune=False, noise_mode="none", min_intensity=50.0)
+    if native_available():
+        rows, meta = _run_parity(src, tmp_path / "shim_zrt", cfg, monkeypatch=monkeypatch)
+    else:
+        out = tmp_path / "shim_zrt.parquet"
+        process_file(src, out, config=cfg, overwrite=True)
+        rows = pq.read_table(out).to_pylist()
+        meta = json.loads(Path(str(out) + ".json").read_text())
+    assert len(rows) == 1
+    assert meta["ms1_scans"] == 12
+
+    # Non-empty backward rt=0.0 MS1 MUST still raise ValueError
+    bad_src = write_mzml(
+        tmp_path / "nonempty_back_rt.mzML",
+        [
+            mzml_spectrum(1, 1.0, [250.1], [500.0], polarity="negative"),
+            mzml_spectrum(2, 0.0, [250.1], [500.0], polarity="negative"),
+        ],
+    )
+    with pytest.raises((ValueError, RuntimeError)):
+        process_file(bad_src, tmp_path / "nonempty_back_rt.parquet", config=cfg)
+
+

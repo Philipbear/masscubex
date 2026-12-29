@@ -35,7 +35,7 @@ struct PipelineRunOptions {
     bool group_isf = true;
     bool include_ion_relations = false;
     bool quant_peak_area = false;
-    int best_ms2_mode = 0;  // 0=fragment_intensity, 1=precursor_intensity, 2=apex
+    int best_ms2_mode = 3;  // 0=fragment_intensity, 1=precursor_intensity, 2=apex, 3=purity_weighted
     double group_min_correlation = 0.85;
     std::vector<AdductRuleCpp> adducts;
     AdductRuleCpp default_pos;

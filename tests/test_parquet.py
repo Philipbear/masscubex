@@ -108,8 +108,10 @@ def test_formats_round_measurements_preserve_identifiers_nulls_and_evidence(tmp_
     assert table["mz"][0].as_py() == 100.12346
     assert table["peak_height"][0].as_py() is None
     assert table["ms2_scan_numbers"][0].as_py() == [None, 9223372036854775807]
+    assert table["ms2_spectrum_indices"][0].as_py() == [0, 1]
+    assert table.schema.field("ms2_spectrum_indices").type == pa.list_(pa.int32())
     assert pq.read_metadata(b).row_group(0).column(0).compression == "ZSTD"
-    assert table.schema.metadata[b"masscubex.table_schema"] == b"14"
+    assert table.schema.metadata[b"masscubex.table_schema"] == b"16"
     assert json.loads(table.schema.metadata[b"masscubex.output_precision"]) == OUTPUT_PRECISION
     assert set(FEATURE_COLUMNS).isdisjoint(
         {
@@ -126,16 +128,14 @@ def test_formats_round_measurements_preserve_identifiers_nulls_and_evidence(tmp_
             "seed_rt_seconds",
             "ms2_count",
             "ms2_native_ids",
-            "ms2_spectrum_indices",
             "is_isotope",
             "segmentation_status",
-            "peak_area",
             "ion_relations",
             "apex_noise_threshold",
-            "gaussian_similarity",
         }
     )
-    assert len(FEATURE_COLUMNS) == 26
+    assert {"peak_area", "gaussian_similarity", "ms2_spectrum_indices"} <= set(FEATURE_COLUMNS)
+    assert len(FEATURE_COLUMNS) == 30
 
 
 def test_rounding_is_output_only_and_tsv_has_fixed_decimal_places(tmp_path):
@@ -200,9 +200,10 @@ def test_empty_and_multiple_row_groups_have_identical_explicit_schema(tmp_path):
 @pytest.mark.parametrize(
     "config,measurements,relations",
     [
-        (Config(), {"peak_height"}, False),
+        (Config(), {"peak_height", "peak_area"}, False),
+        (Config(include_peak_area=False), {"peak_height"}, False),
         (Config(include_peak_area=True), {"peak_height", "peak_area"}, False),
-        (Config(include_ion_relations=True), {"peak_height"}, True),
+        (Config(include_ion_relations=True), {"peak_height", "peak_area"}, True),
         (
             Config(include_peak_area=True, include_ion_relations=True),
             {"peak_height", "peak_area"},
@@ -210,8 +211,8 @@ def test_empty_and_multiple_row_groups_have_identical_explicit_schema(tmp_path):
         ),
         (Config(quant_method="peak_area"), {"peak_area"}, False),
         (Config(quant_method="peak_area", include_ion_relations=True), {"peak_area"}, True),
-        (Config(include_apex_noise_threshold=True), {"peak_height"}, False),
-        (Config(include_gaussian_similarity=True), {"peak_height"}, False),
+        (Config(include_apex_noise_threshold=True), {"peak_height", "peak_area"}, False),
+        (Config(include_gaussian_similarity=False), {"peak_height", "peak_area"}, False),
         (
             Config(
                 include_peak_area=True,
@@ -296,8 +297,9 @@ def test_resume_rebuilds_when_requested_columns_change(sample_file, tmp_path, op
     path = tmp_path / "columns.parquet"
     process_file(sample_file, path)
     assert process_file(sample_file, path, resume=True).status == "skipped"
-    value = "peak_area" if option == "quant_method" else True
-    config = replace(Config(), **{option: value})
+    default_cfg = Config()
+    value = "peak_area" if option == "quant_method" else (not getattr(default_cfg, option))
+    config = replace(default_cfg, **{option: value})
     assert process_file(sample_file, path, config=config, resume=True).status == "ok"
     (row,) = iter_feature_rows(path)
     assert list(row) == feature_columns(config)
@@ -314,7 +316,7 @@ def test_default_parquet_explicit_tsv_and_format_mismatch(sample_file, tmp_path)
     assert result.output.endswith(".features.parquet")
     metadata = json.loads(Path(result.output + ".json").read_text())
     assert metadata["output_format"] == "parquet"
-    assert metadata["schema_version"] == 14
+    assert metadata["schema_version"] == 16
     assert metadata["output_columns"] == FEATURE_COLUMNS
     assert metadata["output_precision"] == OUTPUT_PRECISION
     assert metadata["output_bytes"] == Path(result.output).stat().st_size

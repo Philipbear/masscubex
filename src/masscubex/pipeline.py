@@ -254,7 +254,7 @@ def _filter_eic_bleed(features, spectra, config, configs, discarded_spans, stats
                 i = idxs[pos]
                 drop.add(i)
                 f = features[i]
-                discarded_spans.append((f.mz, f.rt_start_seconds, f.rt_end_seconds, pol))
+                discarded_spans.append((f.mz, f.rt_start_seconds, f.rt_end_seconds, pol, True))
     if not drop:
         return features
     stats["discarded_ms1_bleed_features"] = len(drop)

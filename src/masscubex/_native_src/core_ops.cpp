@@ -60,7 +60,7 @@ static bool robust_region_cpp(
     }
 
     if (use_full_bg) {
-        int k0_sig = std::max(10, static_cast<int>(std::llround(50.0 * scale_bins)));
+        int k0_sig = std::max(10, static_cast<int>(std::llrint(50.0 * scale_bins)));
         double f_bg = 1.0 - static_cast<double>(k0_sig) / static_cast<double>(m);
         if (f_bg < 0.50) f_bg = 0.50;
         else if (f_bg > 0.92) f_bg = 0.92;
@@ -194,11 +194,13 @@ bool scan_is_dense_cpp(const double* mz, const double* intensity, size_t n, doub
     double pts_per_100 = static_cast<double>(total_pos) * (100.0 / span);
     double* cptr = counts_vec.empty() ? stack_counts : counts_vec.data();
     double med_bin_100 = median_inplace(cptr, n_bins) * (100.0 / width);
-    if (pts_per_100 >= 350.0 || med_bin_100 >= 300.0) return true;
+    if (pts_per_100 >= 1500.0 || med_bin_100 >= 1500.0) return true;
     if (pts_per_100 < 80.0 && med_bin_100 < 80.0) return false;
 
-    // Phase 2: only reached for intermediate density [80, 300) pts / 100 Da
+    // Phase 2: check upper-log-MAD spread so dense wide-dynamic-range FTMS/Orbitrap
+    // scans are not misclassified as narrow-spread Q-TOF shot-noise carpets.
     std::vector<double> ualls, pos_bin, lbuf;
+    ualls.reserve(n_bins);
     start = 0;
     while (start < n) {
         double key = std::floor(mz[start] / width);
@@ -216,11 +218,12 @@ bool scan_is_dense_cpp(const double* mz, const double* intensity, size_t n, doub
         }
         start = end;
     }
-    if (!ualls.empty()) {
-        double med_u = median_inplace(ualls.data(), ualls.size());
-        if (med_u <= 0.60) return true;
+    if (ualls.empty()) return false;
+    double med_u = median_inplace(ualls.data(), ualls.size());
+    if (pts_per_100 >= 350.0 || med_bin_100 >= 300.0) {
+        return med_u <= 0.85;
     }
-    return false;
+    return med_u <= 0.60;
 }
 
 void estimate_robust_bins_cpp(
@@ -231,7 +234,7 @@ void estimate_robust_bins_cpp(
     out_thr.assign(n, floor);
     if (n == 0) return;
     bool dense = scan_is_dense_cpp(mz, intensity, n, width);
-    std::vector<double> lbuf;
+    thread_local std::vector<double> lbuf;
     size_t start = 0;
     while (start < n) {
         double key = std::floor(mz[start] / width);
@@ -281,7 +284,7 @@ double regional_threshold_query_cpp(
     if (end <= start) return floor;
     if (mode == 2) {
         double thr = floor;
-        std::vector<double> lbuf;
+        thread_local std::vector<double> lbuf;
         if (robust_region_cpp(intensity + start, end - start, width, fraction, minimum, floor, sigma, dense_scan, thr, scratch, lbuf))
             return thr;
         return floor;
@@ -1373,7 +1376,11 @@ static void find_maxima_cpp(
         double dt = median_inplace(sc1.data(), n - 1);
         if (dt > 0.0) {
             if (cfg.smoothing_seconds > 0.0) sigma = std::max(1e-6, cfg.smoothing_seconds / dt);
-            if (cfg.peak_distance_seconds > 0.0) distance = std::max(1, static_cast<int>(std::ceil(cfg.peak_distance_seconds / dt)));
+            if (cfg.peak_distance_seconds > 0.0) {
+                double dval = std::ceil(cfg.peak_distance_seconds / dt);
+                if (!std::isfinite(dval) || dval > static_cast<double>(n)) dval = static_cast<double>(n);
+                distance = std::max(1, static_cast<int>(dval));
+            }
         }
     }
     gaussian_smooth_f64(values, n, sigma, true, smooth, sc1, sc2, wbuf);
@@ -1581,15 +1588,16 @@ static void eval_eic_bleed_indexed(
                         continue;
                     }
                 }
-                double l_occ = (n_left >= 5) ? (static_cast<double>(p_left) / static_cast<double>(n_left))
-                                             : ((n_right >= 5) ? (static_cast<double>(p_right) / static_cast<double>(n_right)) : 0.0);
-                double r_occ = (n_right >= 5) ? (static_cast<double>(p_right) / static_cast<double>(n_right)) : l_occ;
-                if (std::min(l_occ, r_occ) >= 0.35) {
-                    size_t pk = p / 2;
-                    std::nth_element(flank_vals.begin(), flank_vals.begin() + pk, flank_vals.end());
-                    if (h < 3.0 * flank_vals[pk]) {
-                        drop_flags[fi] = 1;
-                        continue;
+                if (n_left >= 5 && n_right >= 5) {
+                    double l_occ = static_cast<double>(p_left) / static_cast<double>(n_left);
+                    double r_occ = static_cast<double>(p_right) / static_cast<double>(n_right);
+                    if (std::min(l_occ, r_occ) >= 0.35) {
+                        size_t pk = p / 2;
+                        std::nth_element(flank_vals.begin(), flank_vals.begin() + pk, flank_vals.end());
+                        if (h < 3.0 * flank_vals[pk]) {
+                            drop_flags[fi] = 1;
+                            continue;
+                        }
                     }
                 }
             }
@@ -1683,7 +1691,7 @@ std::unique_ptr<ExtractedState> extract_features_cpp(
 
     struct SumScratch {
         std::vector<double> smooth, sc1, sc2, wbuf, guard_buf;
-        std::vector<size_t> peaks;
+        std::vector<size_t> peaks, valleys;
         std::vector<IntervalRec> intervals, next_intervals;
     };
     SumScratch main_sum_scratch;
@@ -1733,8 +1741,9 @@ std::unique_ptr<ExtractedState> extract_features_cpp(
                         sc.next_intervals.push_back(iv);
                         continue;
                     }
-                    std::vector<size_t> valleys;
-                    valleys.reserve(sc.peaks.size() + 1);
+                    auto& valleys = sc.valleys;
+                    valleys.clear();
+                    if (valleys.capacity() < sc.peaks.size() + 1) valleys.reserve(sc.peaks.size() + 1);
                     valleys.push_back(iv.left);
                     for (size_t pi = 0; pi + 1 < sc.peaks.size(); ++pi) {
                         size_t a = sc.peaks[pi], b = sc.peaks[pi + 1];
@@ -1776,14 +1785,16 @@ std::unique_ptr<ExtractedState> extract_features_cpp(
             bool guarded = cfg.peak_shape_guard && is_noisy_guard_cpp(vals, ilen, apex_rel, nsc, noise_limit, sc.guard_buf);
             if (guarded && (gsim < 0.50 || nsc > 6.0)) {
                 double dmass = weighted_central_mz_f64(mzs, vals, ilen, apex_rel);
-                out_disc.push_back({dmass, times[0], times[ilen - 1], pol});
+                uint8_t is_long_bleed =
+                    ((times[ilen - 1] - times[0]) >= 120.0 && iv.count >= 30) ? 1 : 0;
+                out_disc.push_back({dmass, times[0], times[ilen - 1], pol, is_long_bleed});
                 continue;
             }
             double height = y_p[iv.apex];
             double area = integrated_area_seconds_f64(times, vals, ilen);
             double threshold = thr_p[iv.apex];
             if (cfg.noise_mode == 1 && cfg.noise_estimator == 0 && cfg.peak_shape_guard &&
-                cfg.min_scans >= 5 && threshold > 0.0) {
+                cfg.min_scans >= 5 && threshold > cfg.min_intensity) {
                 double snr = height / threshold;
                 if (snr < 2.5 && !(snr >= 1.8 && gsim >= 0.80)) continue;
                 if (snr < 10.0 && gsim < 0.35) {
@@ -2284,7 +2295,7 @@ std::unique_ptr<ExtractedState> extract_features_cpp(
             if (drop[i]) {
                 ++dropped;
                 const auto& f = state->features[i];
-                state->discarded_spans.push_back({f.mz, f.rt_start, f.rt_end, f.polarity});
+                state->discarded_spans.push_back({f.mz, f.rt_start, f.rt_end, f.polarity, 1});
             } else {
                 kept.push_back(std::move(state->features[i]));
             }

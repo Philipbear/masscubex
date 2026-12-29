@@ -220,9 +220,16 @@ def test_default_best_ms2_uses_actual_fragment_sum_before_pruning(tmp_path, form
     f = feature()
     associate_ms2([f], collector.records, config, {})
     assert f.best_ms2_scan_number == 20
-    assert f.best_ms2_score == f.best_ms2_fragment_intensity == 210
-    assert f.best_ms2_selection_method == "fragment_intensity"
+    assert f.best_ms2_fragment_intensity == 210
+    assert f.best_ms2_selection_method == "purity_weighted"
+    assert abs(f.best_ms2_score - 0.15) < 1e-12
     assert f.best_ms2_precursor_intensity == 100
+    # Explicit fragment_intensity mode preserves exact legacy score
+    f_legacy = feature()
+    associate_ms2([f_legacy], collector.records, replace(config, best_ms2="fragment_intensity"), {})
+    assert f_legacy.best_ms2_scan_number == 20
+    assert f_legacy.best_ms2_score == f_legacy.best_ms2_fragment_intensity == 210
+    assert f_legacy.best_ms2_selection_method == "fragment_intensity"
 
 
 def test_profile_ms2_sum_request_preserves_decoded_samples_for_preprocessing(tmp_path):
@@ -367,7 +374,8 @@ def test_end_to_end_ms2_and_quantification_tsv_resume(tmp_path):
     assert float(row["peak_area"]) == pytest.approx(330.0)
     assert "intensity" not in row and "quant_method" not in row
     assert json.loads(row["ms2_scan_numbers"]) == [101, None, 103]
-    assert "ms2_spectrum_indices" not in row and "ms2_native_ids" not in row
+    assert json.loads(row["ms2_spectrum_indices"]) == [2, 4, 6]
+    assert "ms2_native_ids" not in row
     metadata = json.loads((output.parent / (output.name + ".json")).read_text())
     assert metadata["ms2_identifier_fallbacks"] == [
         {

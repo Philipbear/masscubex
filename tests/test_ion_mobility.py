@@ -373,7 +373,7 @@ def test_uncollapsed_centroid_im_frames_match_collapsed_reference(tmp_path, budg
     out_im = tmp_path / "im.parquet"
     process_file(ref_path, out_ref, config=config)
     process_file(im_path, out_im, config=config)
-    strip_idx = {"apex_scan_index", "best_ms2_spectrum_index"}
+    strip_idx = {"apex_scan_index", "best_ms2_spectrum_index", "ms2_spectrum_indices"}
     assert [{k: v for k, v in r.items() if k not in strip_idx} for r in iter_feature_rows(out_im)] == [
         {k: v for k, v in r.items() if k not in strip_idx} for r in iter_feature_rows(out_ref)
     ]

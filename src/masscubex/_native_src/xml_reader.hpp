@@ -6,6 +6,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "common.hpp"
@@ -46,11 +47,14 @@ struct AcquisitionResult {
 struct ReadOptions {
     bool assume_centroid = false;
     bool infer_ms1_representation = true;
+    bool include_ms1 = true;
     bool include_ms2 = true;
     bool decode_ms2 = true;
     bool sum_ms2 = true;
     bool im_collapse = true;  // false => error on IM
     int decode_threads = 1;
+    // Optional filter: when non-empty, decode and retain only MS2 spectra whose spectrum_index is in this set.
+    std::unordered_set<int64_t> ms2_index_filter;
     // MS2 preprocessing parameters (applied inside decode threads when preprocess_ms2=true)
     bool do_preprocess_ms2 = false;
     double ms2_min_intensity = 0.0;
@@ -233,11 +237,16 @@ struct MS1Store {
 };
 
 struct MS2RecordRec {
-    double rt = -1.0;                    // NaN if missing
-    double precursor_mz = -1.0;          // NaN if None
-    double precursor_intensity = -1.0;   // NaN if None
-    double isolation_width = -1.0;       // NaN if None
-    double fragment_intensity = -1.0;    // NaN if None
+    double rt = std::numeric_limits<double>::quiet_NaN();                    // NaN if missing
+    double precursor_mz = std::numeric_limits<double>::quiet_NaN();          // NaN if None
+    double precursor_intensity = std::numeric_limits<double>::quiet_NaN();   // NaN if None
+    double isolation_width = std::numeric_limits<double>::quiet_NaN();       // NaN if None
+    double isolation_target_mz = std::numeric_limits<double>::quiet_NaN();
+    double isolation_lower_offset = std::numeric_limits<double>::quiet_NaN();
+    double isolation_upper_offset = std::numeric_limits<double>::quiet_NaN();
+    double fragment_intensity = std::numeric_limits<double>::quiet_NaN();    // NaN if None
+    double clean_fragment_intensity = std::numeric_limits<double>::quiet_NaN();
+    double precursor_purity = std::numeric_limits<double>::quiet_NaN();
     int64_t spectrum_index = -1;
     int64_t scan_number = -1;            // -1 if None
     std::string native_id;
@@ -245,10 +254,14 @@ struct MS2RecordRec {
     int32_t precursor_charge = 0;        // 0 if None (has_charge distinguishes)
     int32_t precursor_count = 0;
     int32_t peak_count = -1;             // -1 if None
-    // Preceding MS1 scan index in MS1Store by polarity at stream emission time
+    int32_t informative_peak_count = -1; // -1 if None
+    // Preceding & following MS1 scan indices in MS1Store by polarity at stream emission time
     int32_t prev_ms1_pos = -1;
     int32_t prev_ms1_neg = -1;
     int32_t prev_ms1_unk = -1;
+    int32_t next_ms1_pos = -1;
+    int32_t next_ms1_neg = -1;
+    int32_t next_ms1_unk = -1;
     // Record index into DecodedFile::ms2_peaks (-1 if not retained)
     int32_t peak_rec_idx = -1;
     int8_t polarity = POL_UNKNOWN;

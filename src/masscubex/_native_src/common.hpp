@@ -181,8 +181,9 @@ inline double lookup_radius(
 ) {
     double da = fallback_da;
     double ppm = fallback_ppm;
-    for (const auto& r : regions) {
-        if (mz >= r.lower && mz < r.upper) {
+    for (size_t i = 0; i < regions.size(); ++i) {
+        const auto& r = regions[i];
+        if (mz >= r.lower && (mz < r.upper || (i + 1 == regions.size() && mz == r.upper))) {
             if (kind == 0) {
                 da = r.ms1_da;
                 ppm = r.ms1_ppm;
@@ -542,7 +543,7 @@ inline double pearson_pos_f64(const double* x, const double* y, size_t n, int& o
             vy += dy * dy;
         }
     }
-    double denom = std::sqrt(vx * vy);
+    double denom = std::sqrt(vx) * std::sqrt(vy);
     if (denom == 0.0 || !std::isfinite(denom)) return std::numeric_limits<double>::quiet_NaN();
     double r = cov / denom;
     if (r > 1.0) r = 1.0;
@@ -567,7 +568,7 @@ inline double pearson_full_f64(const double* x, const double* y, size_t n) {
         vx += dx * dx;
         vy += dy * dy;
     }
-    double denom = std::sqrt(vx * vy);
+    double denom = std::sqrt(vx) * std::sqrt(vy);
     if (denom == 0.0 || !std::isfinite(denom)) return std::numeric_limits<double>::quiet_NaN();
     double r = cov / denom;
     if (r > 1.0) r = 1.0;

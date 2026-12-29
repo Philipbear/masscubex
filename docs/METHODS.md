@@ -1,153 +1,197 @@
 # MassCubeX methods
 
-MassCubeX is a native `float64` streaming LC-MS feature extractor originally
-inspired by [MassCube](https://github.com/huaxuyu/masscube) 1.2.22. As of
-v0.18.0, MassCubeX drops bit-for-bit compatibility with upstream numerical bugs
-(float32 truncation, integer intensity truncation, valley double-counting,
-`n<3 -> r=1.0`, `+1.0 Da` M+1, hardcoded 300-line Orbitrap MS2 cutoff, etc.)
-in favor of scientifically sound, scale-invariant algorithms. See
+MassCubeX (`v0.20.0`) is a native `float64` two-stage LC-MS platform covering
+both streaming single-file feature extraction (Stage 1) and study-scale
+alignment, gap filling, ion networking, normalization, exact-match MS/MS
+annotation, statistics, and USI-to-quantification lookup (Stage 2). Originally
+inspired by [MassCube](https://github.com/huaxuyu/masscube) 1.2.22, it replaces
+upstream numerical shortcuts (float32 truncation, integer intensity truncation,
+valley double-counting, `n<3 -> r=1.0`, `+1.0 Da` M+1, hardcoded 300-line MS2
+cutoff) with scale-invariant `float64` algorithms accelerated by an optional
+bit-for-bit identical C++17 native engine. See
 [algorithm evolution](UPSTREAM_COMPARISON.md).
 
-## Input and scan preprocessing
+---
+
+## Stage 1: Single-file feature extraction
+
+### Input and scan preprocessing
 
 Before scientific processing, [acquisition screening](ACQUISITION.md) identifies
 confirmed DIA (including >256-window DIA, AIF/MSᴱ with observed-range fallback,
 and variable-upper-limit IMS-AIF) as well as `chromatogram_only`, `non_ms_only`,
 and `non_chromatographic` (MALDI / direct-infusion / constant-RT) exports.
-Confirmed DIA files use MS1-only extraction by default (`--dia-policy process`):
-MS1 isotope/adduct grouping is retained, while DDA-style MS/MS association,
-MS2 seeding and fragment-based grouping are disabled.
+Confirmed DIA files use MS1-only extraction by default (`--dia-policy process`).
 
-The streaming readers support mzML/mzXML, gzip, float32/float64 binary arrays,
-zlib, and built-in Numba/NumPy MS-Numpress (`linear`, including 1-peak 12-byte
-payloads, `pic`, and `slof`) decoders without external C++ extensions. XML root
-tags are sniffed for misnamed `.mzXML`/`.mzML` files; excess trailing base64
-`=` padding, negative optional MS2 sentinels (`-1.0`), empty mzXML `msLevel=""`
-optical channels, and `<fileContent>` representation defaults are handled safely.
-When MS1 representation metadata is missing, `--infer-ms1-representation`
-(default on) infers profile vs centroid representation at the file level.
+Streaming readers decode mzML/mzXML, gzip, float32/float64 binary arrays, zlib
+(with decompression-bomb allocation caps), and built-in MS-Numpress (`linear`,
+`pic`, `slof`). Real-world converter quirks handled safely across both C++17 and
+pure-Python engines include: non-UTF-8 (ISO-8859-1) XML metadata, excess
+trailing base64 `=` padding, negative optional MS2 sentinels (`-1.0`), empty
+Agilent Q-TOF `(m/z=0.0, intensity=0.0)` scan placeholders, mid-run Shimadzu
+LCMS-IT-TOF empty `rt=0.0` MS1 placeholders, empty mzXML `msLevel=""` optical
+channels, and missing MS1 representation metadata (`--infer-ms1-representation`).
 
-Drift-time (`MS:1002476`), inverse reduced mobility (`MS:1002815`) and combined
-ion-mobility binary-array (`MS:1002893` / `MS:1003006` etc.) MS1 inputs are
-collapsed per `(polarity, RT)` frame (including drift-time-adjusted frame RTs)
-before MS1 noise estimation (`--ion-mobility-policy collapse`, default).
-Collapsed IM MS1 files mislabelled `centroid` that exhibit regular-grid 5-point
-profile shoulders across frames (such as Bruker timsTOF raw TOF-bin exports) are
-reclassified file-wide as profile for `centroid_profile()`. FAIMS compensation
-voltages (`MS:1001581`) remain rejected.
+Drift-time (`MS:1002476`), inverse reduced mobility (`MS:1002815`), and combined
+ion-mobility binary-array MS1 inputs are collapsed per `(polarity, RT)` frame
+before MS1 noise estimation (`--ion-mobility-policy collapse`). Collapsed IM MS1
+files mislabelled `centroid` exhibiting regular-grid 5-point profile shoulders
+are reclassified file-wide as profile for `centroid_profile()`. FAIMS CVs
+(`MS:1001581`) remain rejected.
 
-All scientific scan processing runs in full `float64` precision. Profile MS1
-spectra are centroided in `float64` first (using `profile_baseline_bins` to
-protect against single-bin spikes on continuous baselines) before adaptive noise
-filtering and diameter-bounded `float64` adjacent-centroid merging
-(`--centroid-mz-da`, default 0.002 Da).
-
-## Adaptive MS1 noise
+### Adaptive MS1 noise and 2D bleed filtering
 
 The default estimator (`--noise-estimator robust`, `--noise-sigma 3.5`) operates
 in fixed half-open 100 Da bins (`[0,100), [100,200), ...`) and is scale-invariant:
 
-- **Dense or tight-spread shot-noise carpets** (identified at scan level by high
-  point density `>= 350 pts/100 Da` or median bin `>= 300 pts/100 Da`, or medium
-  density `>= 80 pts/100 Da` with tight full-bin upper log-MAD `<= 0.60`; or at
-  bin level by extreme density `>= 1500/100 Da`, `>= 600/100 Da` paired with
-  `full_sig <= 0.85` or `>= 10%` floor ties, `>= 25%` floor ties, or flat
-  electronic floor `umad <= 0.25`) estimate background via upper-semi-MAD in
-  log-intensity on the lower background fraction (`exp(median + sigma * sig)`),
-  with iterative 3-sigma linear clipping fallback when floor ties collapse log-MAD.
-- **Sparse vendor-thresholded spectra** (e.g. Orbitrap FTMS with wide biological
-  dynamic range) use gentle low-tail moments (`mu + sigma * sd` on the lowest
-  `max(5, ceil(0.10*N))` positive intensities), avoiding scan-to-scan threshold
-  cliffs during dense biological elution while honoring `--noise-sigma`.
-- **2D EIC persistent background bleed filter** (`eic_bleed_flags`): after MS1
-  trace extraction (when using `adaptive` + `robust` + `peak_shape_guard`), any
-  feature that fails to rise `>= 3×` above its local flanking or global same-`m/z`
-  EIC background is discarded and recorded in `discarded_spans` so MS2 seeding
-  cannot resurrect column bleed. Real peaks riding on top of bleed and closely
-  eluting real isomers are preserved, and the filter operates identically with or
-  without `--no-group-ions`.
+- **Dense shot-noise carpets** (identified at scan level when high bin density
+  pairs with tight upper log-MAD, avoiding false triggers on wide-dynamic-range
+  Orbitrap biological spectra; or at bin level via extreme density / floor ties /
+  flat electronic floor) estimate background via upper-semi-MAD in log-intensity
+  on the lower background fraction (`exp(median + sigma * sig)`), with iterative
+  3-sigma linear clipping fallback.
+- **Sparse vendor-thresholded spectra** (e.g., Orbitrap FTMS) use gentle low-tail
+  moments (`mu + sigma * sd` on the lowest `max(5, ceil(0.10*N))` positive
+  intensities).
+- **2D EIC persistent background bleed filter** (`eic_bleed_flags`): features
+  that fail to rise `>= 3×` above local flanking or global same-`m/z` EIC
+  background are recorded in `discarded_spans` so real chromatographic peaks
+  riding on bleed are preserved while background ribbons are separated cleanly.
 
-Legacy `--noise-estimator low_tail`, `clipped`, and `consistency` (see
-[NOISE_ESTIMATOR_DESIGN.md](NOISE_ESTIMATOR_DESIGN.md)) remain selectable, along
-with `--noise none --min-intensity VALUE`.
-
-## Trace building, splitting and quantification
+### Trace building, splitting and quantification
 
 The compiled array-pool `TraceTracker` tracks polarity streams independently in
-`float64`:
+`float64`: nearest-match incremental intensity-weighted `m/z` within regional
+`max(Da, m/z × ppm × 1e−6)`, `max_gap_scans=3` + auto-tuned physical
+`max_gap_seconds`, `min_scans=5` + 3-of-4 continuity core, zero-padded Gaussian
+smoothing (`--smoothing-sigma 0.6`), 3% prominence, 0.80 valley depth guard,
+non-overlapping half-open interior valley splits, and `--peak-shape-guard`
+(apex-SNR hysteresis `2.5×`, relaxed to `1.8×` when `gsim >= 0.80`). Feature
+`mz` is the intensity-weighted central `m/z` over `>= 50%` apex scans; both
+`peak_height` and trapezoidal `peak_area` retain full `float64` precision.
 
-1. Match incoming centroids to each active trace's overflow-safe incremental
-   intensity-weighted running `m/z` within the regional MS1 radius
-   `max(Da, m/z × ppm × 1e−6)` (strict nearest match; exact midpoint ties resolve
-   deterministically).
-2. Close traces after `max_gap_scans` consecutive misses (default **3**) or when
-   elapsed time since the last observation exceeds `max_gap_seconds` (auto-tuned
-   when 0 and `--auto-tune` is on).
-3. Require at least `min_scans` observed positive scans (default **5**) and a
-   3-of-4 scan continuity core (when `min_scans >= 3`) to reject scattered noise.
+### Purity-weighted best MS2 and qualitative MS2 retention
 
-Traces are segmented with zero-padded Gaussian smoothing (`--smoothing-sigma 0.6`
-or physical `--smoothing-seconds`), 3% prominence, `--peak-distance 3` (or
-`--peak-distance-seconds`), a 0.80 valley depth guard, and **non-overlapping
-half-open interior valley splits** (eliminating valley double-counting). With
-`--peak-shape-guard` (default on), smooth multi-isomer EICs (`jitter < 1.0`,
-`median/apex < 0.25`) still segment cleanly, noisy sawtooth/flat ribbons
-(`noise_score > 3.0` with `gaussian_similarity < 0.50`, or `noise_score > 6.0`)
-are discarded, apex-SNR hysteresis requires `peak_height >= 2.5 × threshold`
-(relaxed to `>= 1.8 × threshold` for clean Gaussian peaks `gsim >= 0.80`), and
-low/moderate-SNR (`snr < 10.0`) flat boxcars or broken edge stubs (`gsim < 0.35`)
-are rejected while detector-saturated high-SNR peaks and noiseless fixtures
-(`threshold == 0`) are preserved.
+MS2 preprocessing uses `ms2_min_intensity=0.0`, centroids profile MS2 in
+`float64`, and merges centroids within 0.002 Da. Candidate MS1 features are
+ranked by MAP score (`instantaneous interpolated MS1 intensity × Gaussian mass
+likelihood`). For each MS2 scan, MassCubeX computes the bracketing-MS1
+**Precursor Ion Fraction (`precursor_purity` / PIF)** by linearly interpolating
+target vs co-isolated contaminant MS1 intensity across the preceding and
+following same-polarity MS1 scans within the declared isolation window. The
+default `--best-ms2 purity_weighted` selector balances precursor purity against
+cleaned fragment sensitivity to minimize chimeric representative spectra while
+retaining strong fragmentation signal.
 
-Feature `mz` is the intensity-weighted central `m/z` over scans `>= 50%` of apex
-height. `peak_height` and trapezoidal `peak_area` (`intensity * seconds`) retain
-full `float64` precision (no `int()` truncation), alongside `fwhm_seconds`,
-`noise_score`, `scan_count`, and `apex_scan_index`.
+To prevent losing qualitative compound identifications due to noisy or weak MS1
+chromatography, **qualitative MS2 retention is decoupled from MS1 quantitative
+filtering**:
 
-## MS/MS handling and gap filling
+- Every non-empty single-precursor DDA MS2 scan is retained (empty 0-peak MS2
+  spectra never fabricate rows).
+- MS2 triggers with poor/noisy MS1 peak shapes are kept and explicitly tagged
+  `ms1_quant_status="poor_ms1_peak"` rather than discarded.
+- Repeated MS2 triggers hitting persistent column/solvent bleed at the same
+  `(polarity, m/z)` are folded into a single `ms1_quant_status="persistent_bleed"`
+  feature rather than dropped or duplicated across dozens of rows.
+- Every Stage 1 table writes both `ms2_scan_numbers` and `ms2_spectrum_indices`
+  (plus sidecar `ms2_identifier_fallbacks` whenever `scan_number` is missing or
+  duplicated, e.g., SCIEX / Waters `.mzML`), ensuring 100% USI traceability.
 
-MS2 preprocessing uses no vendor-header intensity heuristic
-(`--ms2-min-intensity 0.0` + optional `--ms2-relative-intensity`), centroids
-profile MS2 spectra in `float64`, and merges adjacent centroids within 0.002 Da.
-Overlapping candidate features are ranked by MAP score
-(`instantaneous interpolated MS1 intensity × Gaussian mass-error likelihood`).
-`--best-ms2` selects by `fragment_intensity` (default), `precursor_intensity`,
-or `apex`, with proper nearest-apex fallback when scores are missing. Multi-precursor
-MS2 scans are cleanly recorded under `ms2_skipped_multiprecursor`.
+### Stage 1 ion grouping
 
-Unmatched non-empty single-precursor MS2 scans create `ms2_seeded` rows
-quantified from raw MS1 (`--no-ms2-seeded-features` disables). Empty MS2 spectra
-(`peak_count == 0`) do not fabricate seeded features, explicitly discarded MS1
-bleed/sawtooth spans are never resurrected (`discarded_ms1_noise`), `fixed_window`
-seeds populate `gaussian_similarity`, `fwhm_seconds`, and `noise_score`, and
-sawtooth or dense-carpet 1–2 scan shot-noise spikes lacking a 3-scan continuity
-core (`core3_level`) are pruned (`noisy_ms1_gapfill`, `noise_floor_ms2_seed`)
-while preserving genuine weak and multi-scan small-molecule seeds. When MS1
-auto-tuning succeeds with fewer than 20 MS2 representatives, MS2 tolerances
-scale from the tuned MS1 envelope (`ms1_fallback`) instead of retaining ±0.1 Da.
-See [AUTO_TUNING.md](AUTO_TUNING.md).
+Dual-step (`+1/z`, `+2/z`) DAG isotope envelope discovery across `z = 3, 2, 1`
+with nuclear mass-defect bounds (rejecting `+H2`), followed by batched float64
+CSR adduct, `neutral_loss`, and MS2-supported ISF grouping (`n >= 3` shared
+positive scans, charge conservation). See [ION_GROUPING.md](ION_GROUPING.md).
 
-## Ion grouping
+---
 
-Grouping runs in two stages (see [ION_GROUPING.md](ION_GROUPING.md)):
+## Stage 2: Study-scale analysis
 
-1. **Dual-step (`+1/z`, `+2/z`) DAG isotope envelope discovery** across
-   `z = 3, 2, 1` with step-by-step topological DP, nuclear mass-defect bounds
-   (rejecting `+H2` `+2.01565 Da` even on wide Q-TOF tolerances), fractional
-   `+1/z` requirement for `z > 1`, `n >= 3` shared positive EIC scans (with
-   raw-trace fallback for below-noise `ms2_seeded` features), and strictly
-   leaf-only absorption of co-eluting weak (`scan_count < 3`) `ms2_seeded`
-   isotope candidates under MS1-supported parents.
-2. **Batched float64 CSR adduct, `neutral_loss`, and ISF grouping** (active on
-   both NumPy 1.x and 2.x), enforcing `n >= 3` shared positive scans (`n < 3`
-   returns `NaN`, never `1.0`), strict `frag_mz < anchor.mz - max(0.5, r_ms1)`
-   and charge conservation (`charge(frag) <= charge(parent)`) for ISF, clean
-   flag resets on reassignment, and isotope envelope propagation.
+### Pre-alignment cohort partitioning (`cohorting.py`)
 
-## Repository execution and verification
+- `cohort_mode="polarity"` (default): partitions strictly by explicit
+  `sample_table.cohort` and polarity, automatically splitting polarity-switching
+  files into independent positive and negative slices without ever guessing from
+  filenames.
+- `cohort_mode="auto"`: adds instrument/resolution-tier checks, RT span checks,
+  RT-stratified asymmetric feature overlap (handling sparse solvent blanks
+  without ejection), and majority-compatible clustering (preventing bridge-file
+  collapse) to separate mixed columns/methods/batches (e.g., C18 vs HILIC on the
+  same instrument, or polarity-unlabelled PASEF runs) purely from measured data.
 
-Each file transaction owns validation, calibration, extraction, grouping, atomic
-Parquet/TSV publication (Schema v14, 26 default scalar columns; no MS2 peak
-arrays in Parquet), and a JSON completion sidecar. `--resume` verifies input
-identity, configuration, implementation/dependency fingerprints, and SHA-256
-output checksums.
+### CV-gated RT correction and 1-to-1 alignment (`rt_correction.py`, `alignment.py`)
+
+- **Consensus RT warping**: Selects high-prevalence consensus anchors (no QC
+  labels required) and fits slope-bounded robust Huber-LOWESS
+  (`0.5 <= f'(t) <= 2.0`), gated by internal held-out anchor cross-validation so
+  runs without meaningful drift stay `identity`.
+- **$O(N\log N)$ polarity-strict alignment**: Auto-aggregates `m/z` and RT
+  tolerances from Stage 1 sidecars, performs charge-guarded m/z-weighted 1-to-1
+  matching with fixed-center global reassignment and disjoint-cluster merging,
+  and invokes on-demand MS2 cosine disambiguation whenever multiple or borderline
+  isomer candidates collide (vetoing confirmed MS2 isomer conflicts during both
+  reassignment and merge).
+- **Prevalence & qualitative retention**: Default `min_samples=1` and
+  `keep_ms2_singletons=True` preserve 100% of MS2 features. Features whose
+  observations are all unquantified (`poor_ms1_peak`, `persistent_bleed`,
+  `no_ms1_signal`, etc.) are tagged `quant_reliable=False` until rescued by
+  gap filling in other cohort samples.
+
+### Streaming EIC gap filling (`study_gapfill.py`, `module.cpp`)
+
+Targets missing observations using inverse RT warp mapping and single-pass C++17
+streaming XML EIC integration (profile-aware, locally peak-validated), recording
+`peak_height`, `peak_area`, `gapfill_snr`, and explicit `status="gap_filled"`.
+Recomputes `quant_reliable` idempotently.
+
+### Cross-sample ion networking (`ion_network.py`)
+
+Post-gapfill two-tier neutral-mass clique voting over verified positive/negative
+adduct catalogs (solving highest-peak `[M+H]+`/`[M-H]-` misassignment), variance-
+guarded cross-sample correlation & `log2` ratio-MAD refinement (compatible with
+low-variance homogeneous cohorts), `+1/z` & `+2/z` isotope refinement, strictly
+MS2-supported in-source fragment assignment, unsigned positive integer `charge`,
+and blank fold-change diagnostics (`blank_fold_change`).
+
+### Normalization (`normalization.py`)
+
+1. Optional verified **QC-RLSC** drift/batch correction (applied first, only when
+   verified QC labels and `injection_order` exist), guarded by **leave-one-out
+   cross-validation (LOO-CV) QC-RSD** to prevent LOWESS overfitting.
+2. **Sample normalization**: `float64` virtual-median PQN (default), TIC, median,
+   ISTD, or `none`, strictly excluding `quant_reliable=False` / unquantified
+   observations (never guessing blanks/QCs from filenames).
+
+### Exact-match MS/MS identity annotation (`annotation.py`, `ms2_io.py`, `study_ops.cpp`)
+
+- Native C++17 `mmap` parallel parser for `.msp`/`.mgf` plus JSON (including
+  GNPS `peaks_json`) and Parquet libraries; `.pkl`/`.pickle` is explicitly
+  rejected.
+- Polarity-strict $O(\log L)$ precursor lookup + exact 1-to-1 fragment matching
+  computing BOTH **Li et al. (2021) weighted spectral entropy similarity**
+  (default cutoff `0.75`) and **GNPS sqrt-weighted cosine similarity** (default
+  cutoff `0.70`), combined via `match_logic="any"` (OR, default) or `"all"` (AND)
+  with `min_matched_peaks=3`. Optional secondary `m/z`-RT matching is supported.
+  No `msi_level` column and no `.msp` exports are emitted.
+
+### Statistics (`stats.py`, `study_ops.cpp`)
+
+Pure NumPy/SciPy (zero `scikit-learn`) SVD PCA and verified-group parametric
+(Welch t / one-way ANOVA) + non-parametric (exact/asymptotic Mann-Whitney U /
+Kruskal-Wallis) tests with Benjamini-Hochberg FDR `q`-values. Controlled
+half-minimum imputation and $\log_2$ transformation operate on a working copy
+without mutating stored matrices, and `quant_reliable=False` features are
+strictly excluded from PCA and FDR testing.
+
+### Compact USI-to-quantification reverse index (`usi.py`)
+
+Every cohort with MS2 writes `ms2_index.parquet` sorted by
+`(sample_index, spectrum_index, scan_number)` using Parquet v2
+`DELTA_BINARY_PACKED` + Zstd level 6 (~2–5 bytes/MS2 scan; omits `native_id`
+when scan numbers are unique and omits the file entirely on MS1-only cohorts).
+`lookup_usis()` / `masscubex lookup-usi` parses standard HUPO-PSI / MASST USIs
+(`:scan:`, `:index:`, `:nativeId:`) with strict zero-guessing disambiguation
+across single or multiple studies and joins full per-sample cohort
+quantification.

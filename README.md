@@ -1,12 +1,26 @@
 # MassCubeX
 
-Fast, float64 single-file LC-MS feature extraction from mzML or mzXML to Parquet/TSV,
-originally inspired by [MassCube](https://github.com/huaxuyu/masscube).
-MassCubeX supports centroid and profile MS1/MS2 data, ion mobility (drift-time / 1/K0)
-frame collapsing, polarity switching, scale-invariant robust MS1 noise filtering,
-automatic mass/RT calibration, MAP MS/MS association, dual-step DAG isotope/adduct/ISF
-grouping, and resumable repository-scale execution.
-Dataset alignment is a separate downstream task.
+Fast, native `float64` two-stage LC-MS metabolomics platform from raw `mzML`/`mzXML`
+to compact Zstd Parquet feature tables, study-scale alignment, gap filling, ion
+networking, normalization, exact-match MS/MS annotation, statistics, and MASST
+USI-to-quantification lookup — originally inspired by
+[MassCube](https://github.com/huaxuyu/masscube).
+
+- **Stage 1 (`masscubex extract`)**: Independent, resumable, streaming single-file
+  MS1/MS2 feature extraction designed for repository-scale archives (centroid &
+  profile MS1/MS2, ion mobility / timsTOF PASEF collapsing, polarity switching,
+  scale-invariant robust noise & 2D column-bleed filtering, automatic mass/RT
+  calibration, PIF-weighted `best_ms2`, 100% non-empty MS2 retention decoupled
+  from MS1 peak quality, and dual-step DAG isotope/adduct/ISF grouping).
+- **Stage 2 (`masscubex study` & modular subcommands)**: On-demand post-extraction
+  study analysis directly on Stage 1 feature tables — heterogeneous cohort
+  partitioning (`cohorts`), CV-gated RT correction & 1-to-1 MS2-disambiguated
+  alignment (`align`), streaming C++17 EIC gap filling (`gapfill`), cross-sample
+  neutral-mass clique ion networking (`group`), LOO-CV guarded QC-RLSC & float64
+  virtual-median PQN normalization (`normalize`), polarity-strict exact-match
+  MS/MS identity search (`annotate`, entropy + cosine, zero `pickle`), pure
+  NumPy/SciPy SVD PCA & differential statistics (`stats`, zero `scikit-learn`),
+  and instant MASST USI reverse lookup (`lookup-usi`).
 
 ## Install
 
@@ -22,156 +36,152 @@ python -m pip install -e .
 
 On Linux and macOS, `pip install` automatically compiles the optional native
 C++17 accelerator extension (`masscubex._native`) when a C++17 compiler and
-`zlib` headers are available, delivering 10–17× speedup over the pure-Python/Numba
-engine with bit-for-bit identical output. If no C++ toolchain is available (or on
-Windows, or when `MASSCUBEX_PURE_PYTHON=1` is set), MassCubeX transparently falls
-back to its built-in pure-Python/Numba engine (`masscubex warmup` pre-compiles
-Numba kernels for the fallback path). Built-in MS-Numpress (`linear`, `pic`,
-`slof`) decoders work out of the box in both engines; see the
-[installation guide](docs/USAGE.md#built-in-ms-numpress-decoding).
+`zlib` headers are available, delivering 10–30× single-file speedup and C++17
+acceleration across Stage 2 kernels (alignment, streaming gapfill, ion network,
+QC-RLSC, mmap `.msp`/`.mgf` library loading, parallel MS/MS search, and
+non-parametric statistics) with bit-for-bit parity against the pure-Python/Numba
+fallback (`MASSCUBEX_PURE_PYTHON=1`). Built-in MS-Numpress (`linear`, `pic`,
+`slof`) decoders work out of the box in both engines; see
+[docs/USAGE.md](docs/USAGE.md#built-in-ms-numpress-decoding).
 
-## Command-line usage
+## Quick start
+
+### Stage 1: Single-file feature extraction (`extract`)
 
 Extract one file, a directory tree, or a manifest containing one input path per line:
 
 ```bash
 masscubex extract sample.mzML -o features
-masscubex extract /data/study -o features --workers 4 --resume
+masscubex extract /path/to/raw_study -o features --workers 4 --resume
 masscubex extract --manifest files.txt -o features --workers 4 --resume
 ```
 
-Directories are searched recursively. Manifest paths are relative to the manifest
-file. `.mzML`, `.mzXML`, and their gzip forms are accepted. Each worker processes
-an independent file; reduce `--workers` for large files or limited RAM.
-`--resume` verifies completed outputs and reprocesses stale or incomplete results.
+Parquet with Zstd compression is the **default** (`--format tsv` is optional).
+`.mzML`, `.mzXML`, and their `.gz` forms are accepted.
 
-Parquet with Zstd compression is the **default**. To request TSV:
+### Stage 2: Study-scale analysis on Stage 1 tables (`study` / modular commands)
 
-```bash
-masscubex extract sample.mzXML -o features --format tsv
-```
-
-### Choose output columns
-
-The default table (schema v14) has 26 lightweight scalar columns, including
-**peak height**, RT boundaries, `scan_count`, `fwhm_seconds`, `noise_score`,
-`apex_scan_index`, all associated MS/MS scan numbers, lightweight best-MS/MS
-metadata (`best_ms2_scan_number`, `best_ms2_spectrum_index`,
-`best_ms2_precursor_mz`, `best_ms2_isolation_width`, `best_ms2_peak_count`,
-`best_ms2_fragment_intensity`), feature origin, `gapfill_status`, and compact
-adduct/charge/isotope/in-source-fragment labels. Full MS/MS peak arrays are
-never stored in the feature table.
-
-| Option | Effect |
-| --- | --- |
-| `--include-peak-area` | Add peak area alongside height |
-| `--quant-method peak_area` | Export area instead of height |
-| `--include-ion-relations` | Add detailed ion-group relationships |
-| `--include-apex-noise-threshold` | Add the local apex noise threshold |
-| `--include-gaussian-similarity` | Add the Gaussian peak-shape score |
+Run the full Stage 2 pipeline directly on extracted Stage 1 Parquet tables:
 
 ```bash
-masscubex extract sample.mzML -o features --include-peak-area --include-ion-relations
+masscubex study features/ -o study_out \
+  --sample-table samples.csv \
+  --msms-library reference_pos.msp \
+  --workers 4
 ```
 
-RT and FWHM are in seconds (two decimals); m/z has five decimals, isolation
-width has three, and intensities, areas, noise scores, correlation and shape
-scores have four decimals (preserving normalized sub-unit intensities). Tables
-have source-path hashes in their filenames to avoid collisions, plus a JSON
-sidecar containing parameters, calibration, acquisition information and
-exceptional MS/MS identifier lookups.
-
-### Noise, grouping and saved parameters
-
-The default MS1 noise pipeline (`--noise-estimator robust`, `--noise-sigma 3.5`,
-`--peak-shape-guard`) is scale-invariant and adapts automatically between sparse
-vendor-thresholded spectra (e.g., Orbitrap FTMS) and dense shot-noise spectra
-(e.g., Q-TOF, profile, or floor-tied blanks) in fixed 100 Da bins, paired with a
-2D EIC persistent background bleed filter, apex-SNR hysteresis, and dense-carpet
-MS2-seed pruning so normal solvent blanks stay compact (`< 3,000` features across
-Orbitrap, Q-TOF, timsTOF/IMS, and profile blanks) without sacrificing true
-biological peaks or halogen isotope envelopes. Legacy `--noise-estimator
-low_tail`, `clipped`, and `consistency` estimators remain available:
+Or run a combined Stage 1 + Stage 2 workflow in one command:
 
 ```bash
-masscubex extract sample.mzML -o features --noise-estimator consistency
-masscubex adducts
-masscubex extract sample.mzML -o features --adducts 1-15,22,23
-masscubex defaults > params.json
-masscubex extract /data/study -o features --config params.json --workers 4 --resume
-masscubex extract --help
+masscubex workflow /path/to/raw_study -o study_out --workers 4
 ```
 
-Explicit flags override JSON settings. Auto-tuning, profile centroiding,
-MS/MS-seeded gap filling and ion grouping are enabled by default.
-
-## Failed files and DIA
-
-Corrupt or missing files are recorded and processing continues. Confidently
-recognized DIA acquisitions, including AIF/MSᴱ, SWATH and mixed DDA/DIA files,
-produce **MS1 feature tables** by default. DDA-style MS/MS association,
-MS2-seeded features and MS2-based in-source-fragment grouping are disabled for
-those files; MS1 isotope/adduct grouping remains enabled. No DIA deconvolution
-is performed. Files without MS1 scans receive a specific file error.
-Use `--dia-policy skip` or `error` for an explicit exclusion policy.
-Unknown acquisition modes retain the ordinary configured processing, with
-their uncertainty recorded. JSON sidecars retain both requested `config` and
-per-file `effective_config`, plus the applied `acquisition_policy`.
-
-Each run writes `features/reports/<run-id>/` containing `summary.json`,
-`errors.tsv`, `skipped.tsv`, and `files.jsonl`. A batch with file errors finishes
-with a nonzero exit code; global setup or storage failures can abort a run.
-After repairing inputs, retry the error list:
+Every Stage 2 stage is also an independent subcommand (`cohorts`, `align`,
+`gapfill`, `group`, `normalize`, `annotate`, `stats`, `lookup-usi`):
 
 ```bash
-masscubex extract --retry-errors features/reports/RUN_ID/errors.tsv -o features --resume
+masscubex cohorts features/ --cohort-mode auto
+masscubex align features/ -o study_out --cohort-mode polarity
+masscubex gapfill study_out --workers 4
+masscubex group study_out
+masscubex normalize study_out --sample-table samples.csv
+masscubex annotate study_out --msms-library library.msp --entropy-cutoff 0.75 --cosine-cutoff 0.70
+masscubex stats study_out --sample-table samples.csv
 ```
 
-## Speed
+### MASST USI → aligned feature & quantification lookup (`lookup-usi`)
 
-With the compiled C++17 native engine (`v0.19.0`, single-pass fused XML
-inspection + parallel decode + inline profile centroiding + block-pooled trace
-tracking), measured end-to-end on real public LC-MS datasets (Ubuntu Linux
-server, GCC 14.3, Python 3.12):
+Every aligned cohort with MS/MS writes an ultra-compact `ms2_index.parquet`
+(~2–5 bytes per MS2 scan, Parquet v2 `DELTA_BINARY_PACKED` + Zstd-6; omitted on
+MS1-only cohorts) mapping **every** associated MS2 scan (`:scan:`, `:index:`,
+and fallback `:nativeId:` for SCIEX/Waters) back to its `aligned_feature_id`.
+Feed MASST match tables (`.tsv`/`.csv` with a `USI` column) or plain-text USI
+lists directly into `lookup-usi` across one or multiple aligned studies:
 
-- **Single file vs upstream MassCube 1.2.22** (matched settings, even with
-  upstream accelerated by MassCubeX's `lxml` reader and Numba noise):
-  **40.4×–48.6× faster** on 1 thread and **48.2×–56.8× faster** on 8 threads
-  (`0.43–0.69 s/file` vs `23.5–34.8 s/file` on Orbitrap DDA files; full default
-  pipeline with auto-tuning, 2D bleed filtering, MS2 seeding, and DAG grouping
-  runs in `0.59–0.79 s/file`).
-- **Single file vs pure-Python/Numba MassCubeX**: **10.4×–16.5× faster** with
-  zero-diff row-for-row parity (verified across Orbitrap, Q-TOF, timsTOF/IM, and
-  profile mzML/mzXML files).
-- **Multi-worker batch** (`--workers 32` across 64 Orbitrap `.mzML` files,
-  1.71 GiB total): **9.90 s** matched (`0.155 s/file`, `173 MB/s`, **~215×**
-  throughput vs single-worker boosted upstream) and **10.36 s** with full
-  defaults (`0.162 s/file`, `165 MB/s`).
-- **Large multi-gigabyte files & bounded streaming RSS**: 11.3 GB / 1.26B-point
-  profile mzML (**~332 MB** peak RSS, **0 MB** temp spill), 13.1 GB / 1.42B-point
-  profile mzML (**~447 MB** peak RSS, **0 MB** temp spill), and 4.25 GB /
-  1.27M-spectrum (786k MS2) IM+PASEF mzML (**~845 MB** peak RSS) — streaming with
-  sliding-prefix `munmap`, inline profile post-filtering, bounded `pread()` spill
-  stores (`--scan-cache-mb`, respecting `MASSCUBEX_TMPDIR`/`TMPDIR`), and in-place
-  EIC indexing.
+```bash
+masscubex lookup-usi study_dir_1 study_dir_2 \
+  --usi-file masst_matches.tsv \
+  -o masst_quant_out \
+  --format parquet --include-missing
+```
 
-Set `MASSCUBEX_DECODE_THREADS=N` to tune single-file parallelism (default up to
-8; automatically pinned to 1 per worker in multi-worker batches), `MASSCUBEX_TMPDIR`
-to override the spill directory, or `MASSCUBEX_PURE_PYTHON=1` to force the
-pure-Python/Numba reference path.
+```python
+from masscubex import lookup_usis
 
-## Methods and license
+res = lookup_usis(
+    ["study_dir_1", "study_dir_2"],
+    ["mzspec:MSV000094756:sample.mzML:scan:1234"],
+    include_quant=True,
+    include_missing_samples=True,
+)
+# res.matches: feature summary, quant_reliable, adduct, annotation, stats
+# res.quantification: full per-sample peak_height, peak_area, norm_intensity, group
+```
 
-As of v0.19.0, MassCubeX pairs native `float64` preprocessing, universal 2D
-noise & column-bleed filtering, apex-SNR hysteresis, weighted-`m/z` tracing with
-physical gap limits, non-overlapping valley segmentation, MAP MS/MS association,
-and dual-step (`+1/z`, `+2/z`) DAG isotope/adduct/ISF grouping with an optional
-bit-for-bit identical C++17 native engine. See
-[algorithm changes](docs/UPSTREAM_COMPARISON.md).
+## Outputs & schema highlights
 
-[CLI reference](docs/USAGE.md) · [Methods](docs/METHODS.md) ·
+- **Stage 1 (Schema v16, 30 default lightweight columns)**: Zstd Parquet +
+  JSON sidecar (`peak_height`, `peak_area`, `gaussian_similarity`, RT/FWHM,
+  `ms2_scan_numbers`, `ms2_spectrum_indices`, PIF-weighted `best_ms2_*` metadata
+  including `best_ms2_precursor_purity`, `feature_origin`, `ms1_quant_status`,
+  adduct/charge/isotope/ISF labels). Full MS2 peak arrays are never stored in
+  the feature table.
+- **Qualitative MS2 retention decoupled from MS1 peak quality**: All non-empty
+  DDA MS2 scans are preserved — weak/poor MS1 peaks are flagged
+  `ms1_quant_status="poor_ms1_peak"` and persistent column-bleed triggers are
+  folded into a single `persistent_bleed` feature per `(polarity, m/z)`. Stage 2
+  annotates 100% of MS2 features while isolating `quant_reliable=False` features
+  from normalization factors, PCA, and differential statistics.
+- **Stage 2 outputs (compact Zstd Parquet + JSON only)**: `samples.parquet`,
+  `aligned_features.parquet`, sparse `aligned_observations.parquet`,
+  `ms2_index.parquet` (when MS2 present), `workflow_metadata.json`, and
+  `cohorts.json` (for multi-cohort directories). No `.msp` exports, no
+  `msi_level` column, no `pickle.load`, no `scikit-learn` dependency.
+
+## Noise, DIA, and error resilience
+
+- **Scale-invariant MS1 noise**: `--noise-estimator robust` (`--noise-sigma 3.5`,
+  `--peak-shape-guard`) adapts between sparse FTMS spectra and dense Q-TOF /
+  profile shot-noise carpets in fixed 100 Da bins, paired with a 2D EIC
+  persistent background bleed filter and apex-SNR hysteresis.
+- **Vendor converter resilience**: Handles MS-Numpress, profile/centroid auto-inference,
+  ion mobility / timsTOF PASEF frame collapsing, non-UTF-8 XML metadata,
+  Agilent empty-scan `(0.0, 0.0)` placeholders, Shimadzu IT-TOF mid-run empty
+  `rt=0.0` scans, and truncated/corrupt files (isolated per file in batch reports
+  without halting the study).
+- **Confirmed DIA**: Produces MS1-only feature tables by default
+  (`--dia-policy process`; `--dia-policy skip` or `error` available).
+
+## Performance & memory
+
+Measured with the compiled C++17 native engine (`v0.20.0`, GCC / Linux, Python 3.12):
+
+- **Stage 1 single-file extraction**: **40–57× faster** than upstream MassCube
+  1.2.22 (`0.14–1.48 s/file` across Thermo Orbitrap, Agilent Q-TOF, SCIEX
+  TripleTOF, Waters Q-TOF, Shimadzu, and Bruker Q-TOF/timsTOF) and **10–31×
+  faster** than pure-Python/Numba MassCubeX with `0.0e+00` bit-for-bit parity.
+- **Bounded streaming RSS on multi-GB files**: 351 MB timsTOF PASEF (**3.66 s**,
+  **425 MB** peak RSS), 778 MB profile mzML (**9.54 s**, **380 MB** peak RSS),
+  1.25 GB profile mzML (**1.85 s**, **315 MB** peak RSS), 13.1 GB / 1.42B-point
+  profile mzML (**447 MB** peak RSS, 0 MB temp spill).
+- **Stage 2 study pipeline**: Full 20–24 file studies (`extract → align →
+  gapfill → group → normalize`) complete in **13–32 s** with exact `0.0`
+  C++17 vs pure-Python parity verified across 87,527 aligned features / 305,989
+  observations; 6.3 GB / 1.94M-spectrum HRAM `.msp` loads in **~25–37 s** and
+  searches ~20k MS2 features in **< 2 s**; `ms2_index.parquet` averages **2.1–4.6
+  bytes per MS2 scan** (0.5% of observations on Orbitrap) and resolves 1,750
+  cross-study MASST USIs + full cohort quantification in **460 ms**.
+
+Environment variables: `MASSCUBEX_DECODE_THREADS=N` (Stage 1 threads),
+`MASSCUBEX_STUDY_THREADS=N` (Stage 2 C++ threads), `MASSCUBEX_TMPDIR` (spill
+directory), `MASSCUBEX_PURE_PYTHON=1` (pure-Python/Numba reference path).
+
+## Documentation & license
+
+[CLI & Usage](docs/USAGE.md) · [Methods](docs/METHODS.md) ·
 [Calibration](docs/AUTO_TUNING.md) · [Ion grouping](docs/ION_GROUPING.md) ·
-[DIA detection](docs/ACQUISITION.md) · [Development](docs/DEVELOPMENT.md)
+[DIA detection](docs/ACQUISITION.md) · [Algorithm changes](docs/UPSTREAM_COMPARISON.md) ·
+[Development](docs/DEVELOPMENT.md)
 
 Apache License 2.0, with retained BSD notices for NumPy/SciPy compatibility
 code. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [third-party licenses](licenses).

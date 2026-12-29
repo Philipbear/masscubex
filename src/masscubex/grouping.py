@@ -25,6 +25,7 @@ from .tuning import config_for
 
 
 C13_DELTA = 1.003354835
+_EXCLUDED_GROUP_STATUSES = frozenset({"poor_ms1_peak", "persistent_bleed"})
 
 
 @njit(cache=True, nogil=True)
@@ -199,6 +200,7 @@ def _discover_isotope_envelopes(
     config,
     configs,
     spectra,
+    stats=None,
 ):
     """Discover monoisotopic-rooted (+1/z, +2/z) isotope envelopes via DAG components.
 
@@ -217,7 +219,19 @@ def _discover_isotope_envelopes(
         for pol in set(polarities)
         if pol in valid_polarities
     }
-    has_tuned = {pol: bool(configs and pol in configs) for pol in eff_by_pol}
+    pt_pols = (
+        stats.get("parameter_tuning", {}).get("polarities", {})
+        if isinstance(stats, dict)
+        else {}
+    )
+    has_tuned = {
+        pol: (
+            pt_pols[pol].get("status") == "tuned"
+            if pol in pt_pols
+            else bool(configs and pol in configs)
+        )
+        for pol in eff_by_pol
+    }
 
     # Cache prepared EIC query per (anchor_idx, eic_tol_rounded) so repeated partner
     # queries for one peak reuse the scan-time join.
@@ -285,7 +299,10 @@ def _discover_isotope_envelopes(
     remaining = {
         i
         for i in range(n)
-        if polarities[i] in valid_polarities and features[i].scan_count >= 3 and heights[i] > 0
+        if polarities[i] in valid_polarities
+        and features[i].scan_count >= 3
+        and heights[i] > 0
+        and features[i].ms1_quant_status not in _EXCLUDED_GROUP_STATUSES
     }
     envelopes = {}
     iso_child_root = {}
@@ -446,7 +463,7 @@ def _discover_isotope_envelopes(
                                 if prev2 is not None and (masses[v] - masses[prev2]) > 2.0110 / z:
                                     continue
                             rt_diff = abs(apices[v] - apices[u])
-                            rank = (r, -rt_diff, -dm_err, heights[v])
+                            rank = (r, -rt_diff, -dm_err, heights[v], -v)
                             prev = best_for_step.get(step_v)
                             if prev is None or rank > prev[0]:
                                 target_mz = masses[root] + step_v * (C13_DELTA / z)
@@ -517,6 +534,7 @@ def _discover_isotope_envelopes(
                 pol not in valid_polarities
                 or fv.feature_origin != "ms2_seeded"
                 or fv.scan_count >= 3
+                or fv.ms1_quant_status == "persistent_bleed"
             ):
                 continue
             eff = eff_by_pol[pol]
@@ -647,7 +665,13 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
     polarity_codes = np.array(
         [{"positive": 1, "negative": -1}.get(p, 0) for p in polarities], dtype=np.int8
     )
-    observed = np.array([f.scan_count > 0 for f in features], dtype=np.bool_)
+    observed = np.array(
+        [
+            f.scan_count >= 3 and f.ms1_quant_status not in _EXCLUDED_GROUP_STATUSES
+            for f in features
+        ],
+        dtype=np.bool_,
+    )
     order = np.argsort(-heights, kind="stable")
     priority = np.empty(len(order), dtype=np.int64)
     priority[order] = np.arange(len(order))
@@ -666,6 +690,7 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
         config,
         configs,
         spectra,
+        stats=stats,
     )
 
     # Pre-build float64 batched CSR query indices (active on BOTH NumPy 1.x & 2.x).
@@ -826,7 +851,7 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
         f.group_id = stats["ion_groups"]
         f.isotope_state = "M+0"
         f.is_isotope = False
-        if not f.scan_count:
+        if not observed[anchor]:
             continue
         attach_envelope(anchor)
         anchor_iso_set = set(children_isotopes.get(anchor, ()))
@@ -956,27 +981,40 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
             ]
             if not candidates:
                 continue
-            child = min(candidates, key=lambda j: abs(apices[j] - apices[anchor]))
-            y = get_eic(masses[child])
+            candidates.sort(key=lambda j: (abs(apices[j] - apices[anchor]), int(priority[j])))
             if ordered_times is None:
                 ordered_times = len(times) <= 1 or bool(np.all(times[:-1] < times[1:]))
-            if ordered_times:
-                count, correlation = _positive_correlation(f.trace[:, 0], y)
-            else:
-                count, correlation = trace_correlation(f.trace, np.column_stack((y, times)))
-            g_cand = features[child]
-            if (
-                (f.feature_origin == "ms2_seeded" or g_cand.feature_origin == "ms2_seeded")
-                and g_cand.trace is not None
-                and len(g_cand.trace) >= 3
-                and len(f.trace) >= 3
-            ):
-                t_cnt, t_corr = trace_correlation(f.trace, g_cand.trace)
-                if t_cnt >= 3 and math.isfinite(t_corr) and (
-                    count < 3 or not math.isfinite(correlation) or t_corr > correlation
+            child = None
+            count = 0
+            correlation = float("nan")
+            for cand_j in candidates:
+                y = get_eic(masses[cand_j])
+                if ordered_times:
+                    c_cnt, c_corr = _positive_correlation(f.trace[:, 0], y)
+                else:
+                    c_cnt, c_corr = trace_correlation(f.trace, np.column_stack((y, times)))
+                g_cand = features[cand_j]
+                if (
+                    (f.feature_origin == "ms2_seeded" or g_cand.feature_origin == "ms2_seeded")
+                    and g_cand.trace is not None
+                    and len(g_cand.trace) >= 3
+                    and len(f.trace) >= 3
                 ):
-                    count, correlation = t_cnt, t_corr
-            if count < 3 or not math.isfinite(correlation) or not correlation > config.group_min_correlation:
+                    t_cnt, t_corr = trace_correlation(f.trace, g_cand.trace)
+                    if t_cnt >= 3 and math.isfinite(t_corr) and (
+                        c_cnt < 3 or not math.isfinite(c_corr) or t_corr > c_corr
+                    ):
+                        c_cnt, c_corr = t_cnt, t_corr
+                if (
+                    c_cnt >= 3
+                    and math.isfinite(c_corr)
+                    and c_corr > config.group_min_correlation
+                ):
+                    child = cand_j
+                    count = c_cnt
+                    correlation = c_corr
+                    break
+            if child is None:
                 continue
             own(child, anchor)
             g = features[child]
@@ -1036,8 +1074,10 @@ def group_ions(features, records, config, stats, configs=None, *, spectra=None):
                     evidence_ms2_native_id=best.native_id,
                     evidence_ms2_spectrum_index=best.spectrum_index,
                     fragment_mz=target,
-                    fragment_relative_intensity=float(
-                        best.intensity[product] / best.intensity.max()
+                    fragment_relative_intensity=(
+                        float(best.intensity[product] / best_max)
+                        if (best_max := float(best.intensity.max())) > 0.0
+                        else 0.0
                     ),
                 )
                 links[anchor].append({**proof, "role": "parent", "partner_feature_id": child + 1})

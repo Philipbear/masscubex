@@ -453,7 +453,12 @@ def run_native_pipeline_from_decoded(
 
         rules = selected_adducts(runtime_config.adduct_ids, runtime_config.custom_adducts)
         cat = catalog()
-        best_mode_map = {"fragment_intensity": 0, "precursor_intensity": 1, "apex": 2}
+        best_mode_map = {
+            "fragment_intensity": 0,
+            "precursor_intensity": 1,
+            "apex": 2,
+            "purity_weighted": 3,
+        }
         do_eic_bleed = (
             runtime_config.noise_mode == "adaptive"
             and runtime_config.noise_estimator == "robust"

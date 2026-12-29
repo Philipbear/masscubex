@@ -65,6 +65,7 @@ class _Measurement:
     core3_level: float = 0.0
     noisy_guard: bool = False
     jagged_dense: bool = False
+    hits_poor_shape: bool = False
 
 
 def _impute_missing_height(feature, measurement, config):
@@ -89,20 +90,28 @@ def _impute_missing_height(feature, measurement, config):
     # gapfill_status reason and MS2 seed metadata so the placeholder is auditable.
 
 
-def _build_discarded_index(discarded_spans):
-    """Index discarded MS1 bleed/sawtooth spans by polarity for O(log N) lookup."""
-    by_polarity = {}
-    for mz, start, end, polarity in discarded_spans:
-        by_polarity.setdefault(polarity, []).append((float(mz), float(start), float(end)))
-    index = {}
-    for polarity, rows in by_polarity.items():
-        rows.sort(key=lambda item: item[0])
-        index[polarity] = (
-            np.array([r[0] for r in rows], dtype=np.float64),
-            np.array([r[1] for r in rows], dtype=np.float64),
-            np.array([r[2] for r in rows], dtype=np.float64),
-        )
-    return index
+def _build_discarded_indices(discarded_spans):
+    """Split discarded MS1 spans into (poor_shape_index, bleed_index) by polarity."""
+    poor_by_pol = {}
+    bleed_by_pol = {}
+    for span in discarded_spans:
+        mz, start, end, polarity = span[0], span[1], span[2], span[3]
+        is_bleed = bool(span[4]) if len(span) >= 5 else False
+        target = bleed_by_pol if is_bleed else poor_by_pol
+        target.setdefault(polarity, []).append((float(mz), float(start), float(end)))
+
+    def _compile(by_pol):
+        index = {}
+        for polarity, rows in by_pol.items():
+            rows.sort(key=lambda item: item[0])
+            index[polarity] = (
+                np.array([r[0] for r in rows], dtype=np.float64),
+                np.array([r[1] for r in rows], dtype=np.float64),
+                np.array([r[2] for r in rows], dtype=np.float64),
+            )
+        return index
+
+    return _compile(poor_by_pol), _compile(bleed_by_pol)
 
 
 def _hits_discarded_span(scan, polarity, effective, discarded_index):
@@ -128,30 +137,20 @@ def _hits_discarded_span(scan, polarity, effective, discarded_index):
     return False
 
 
-def _seeded_prune_reason(feature, measurement, effective, trace_arr=None):
-    """Reject non-chromatographic sawtooth/dense-shot-noise ms2_seeded raw EICs."""
+def _classify_seeded_ms1_quality(feature, measurement, effective, trace_arr=None):
+    """Compute shape metrics and tag poor-MS1 ms2_seeded features without deleting MS2.
+
+    Poor MS1 peak shape or low MS1 SNR only indicates that the feature is unsuitable
+    for MS1 quantification — qualitative MS/MS identification is always preserved.
+    """
     is_dense_carpet = (
         effective.noise_mode == "adaptive"
         and effective.noise_estimator == "robust"
         and measurement.scans > 0
         and measurement.dense_scans * 2 >= measurement.scans
     )
-    if feature.scan_count <= 0:
-        # On dense shot-noise carpets (raw Q-TOF/timsTOF noise floor present across
-        # scans), zero observed raw MS1 signal indicates a phantom/chimeric MS2
-        # trigger rather than a vendor-thresholded metabolite. Preserve explicit
-        # diagnostic statuses (sampling_limit, ambiguous_polarity, no_ms1_scans)
-        # and sparse-spectrum imputed_noise (Orbitrap FTMS, small synthetic runs).
-        if is_dense_carpet and feature.ms1_quant_status in {
-            "no_ms1_signal",
-            "no_local_ms1_signal",
-            "no_local_peak",
-            "imputed_noise",
-        }:
-            return "noise_floor_ms2_seed"
-        return None
-    if feature.ms1_quant_status != "gap_filled":
-        return None
+    if feature.scan_count <= 0 or feature.ms1_quant_status != "gap_filled":
+        return
     y = trace_arr[:, 0] if trace_arr is not None and len(trace_arr) > 0 else None
     t = trace_arr[:, 1] if trace_arr is not None and len(trace_arr) > 0 else None
     gsim_val = feature.gaussian_similarity
@@ -179,8 +178,10 @@ def _seeded_prune_reason(feature, measurement, effective, trace_arr=None):
             noisy_guard = False
             jagged_dense = False
         measurement.core3_level = float(_core3_level(y))
-    # On dense carpets, a 1-scan random spike atop jagged noise yields gsim ~0.50-0.68
-    # by collapsing the fitted Gaussian to a delta spike; require >= 0.70 when noisy_guard fires.
+
+    if measurement.hits_poor_shape:
+        feature.ms1_quant_status = "poor_ms1_peak"
+        return
     gsim_guard_limit = 0.70 if is_dense_carpet else 0.50
     if (
         effective.peak_shape_guard
@@ -189,7 +190,8 @@ def _seeded_prune_reason(feature, measurement, effective, trace_arr=None):
         and gsim_val is not None
         and gsim_val < gsim_guard_limit
     ):
-        return "noisy_ms1_gapfill"
+        feature.ms1_quant_status = "poor_ms1_peak"
+        return
     if is_dense_carpet:
         thresholds = [row[2] for row in measurement.dense_thresholds if row[2] > 0]
         if not thresholds:
@@ -201,18 +203,19 @@ def _seeded_prune_reason(feature, measurement, effective, trace_arr=None):
             core3 = float(measurement.core3_level)
             sig_core_ok = core3 >= max(0.45 * thr, 0.30 * height)
             if measurement.refine:
-                if not measurement.has_continuity_core and height <= 2.0 * thr:
-                    return "noise_floor_ms2_seed"
-                if height <= 2.5 * thr and not sig_core_ok:
-                    return "noise_floor_ms2_seed"
-                if height <= thr and (gsim < 0.50 or (jagged_dense and gsim < 0.75)):
-                    return "noise_floor_ms2_seed"
+                if (
+                    (not measurement.has_continuity_core and height <= 2.0 * thr)
+                    or (height <= 2.5 * thr and not sig_core_ok)
+                    or (height <= thr and (gsim < 0.50 or (jagged_dense and gsim < 0.75)))
+                ):
+                    feature.ms1_quant_status = "poor_ms1_peak"
             elif y is not None and len(y) > 0:
                 dt = float(np.median(np.diff(t))) if len(t) > 1 else 0.0
                 loc_pad = max(float(effective.ms2_rt_tolerance), 2.0 * dt, 1.0)
                 has_local = bool(np.any(y[np.abs(t - feature.seed_rt_seconds) <= loc_pad] > 0))
                 if not has_local:
-                    return "noise_floor_ms2_seed"
+                    feature.ms1_quant_status = "poor_ms1_peak"
+                    return
                 has_core = bool(_has_continuity_core(y, 3))
                 if height <= 2.5 * thr and (
                     not has_core
@@ -220,8 +223,7 @@ def _seeded_prune_reason(feature, measurement, effective, trace_arr=None):
                     or gsim < 0.50
                     or (jagged_dense and gsim < 0.75)
                 ):
-                    return "noise_floor_ms2_seed"
-    return None
+                    feature.ms1_quant_status = "poor_ms1_peak"
 
 
 def seed_ms2_features(
@@ -258,36 +260,91 @@ def seed_ms2_features(
         return assignments
     polarities = stats["ms1_polarities"]
     ms2_polarities = {s.polarity for s in records} - {"unknown"}
-    discarded_index = _build_discarded_index(discarded_spans) if discarded_spans else {}
+    poor_shape_index, bleed_index = (
+        _build_discarded_indices(discarded_spans) if discarded_spans else ({}, {})
+    )
     measurements = []
-    seed_index = []  # Sorted (m/z, feature index); only added features are indexed.
+    feat_to_meas = {}
+    seed_index = []  # Sorted (m/z, feature index); only non-bleed added features are indexed.
+    bleed_seed_index = []  # Sorted (m/z, feature index) for folded persistent_bleed features.
     first_feature = len(features)
     for i in sorted(range(len(records)), key=lambda i: records[i].spectrum_index):
         scan = records[i]
-        if assignments[i].feature_index is not None or ineligible_reason(scan, config):
-            continue
-        if scan.peak_count is not None and scan.peak_count == 0:
-            assignments[i] = MS2Assignment(None, "empty_ms2_spectrum")
+        if assignments[i].feature_index is not None:
             continue
         polarity = scan.polarity
         if polarity == "unknown" and len(polarities) == 1:
             polarity = polarities[0]
         effective = config_for(polarity, config, configs)
+        if ineligible_reason(scan, effective):
+            continue
+        if scan.peak_count is not None and scan.peak_count == 0:
+            assignments[i] = MS2Assignment(None, "empty_ms2_spectrum")
+            continue
         extraction_polarity = polarity
         if polarity == "unknown" and len(polarities) > 1:
             extraction_polarity = None
         elif polarities == ["unknown"]:
             extraction_polarity = "unknown" if len(ms2_polarities) <= 1 else None
-        if _hits_discarded_span(
-            scan, extraction_polarity or polarity, effective, discarded_index
+        tolerance = mass_radius(scan.precursor_mz, effective, "ms2")
+        if extraction_polarity is not None and _hits_discarded_span(
+            scan, extraction_polarity, effective, bleed_index
         ):
-            assignments[i] = MS2Assignment(None, "discarded_ms1_noise")
+            # Fold persistent column/solvent bleed MS2 triggers per (polarity, m/z) into
+            # a single qualitative-only feature rather than dropping or duplicating rows.
+            bleft = bisect_left(bleed_seed_index, (scan.precursor_mz - tolerance, -1))
+            bright = bisect_right(bleed_seed_index, (scan.precursor_mz + tolerance, len(features)))
+            bcands = [
+                j
+                for _, j in bleed_seed_index[bleft:bright]
+                if features[j].polarity == polarity
+                and abs(features[j].mz - scan.precursor_mz) <= tolerance
+            ]
+            if bcands:
+                best = min(
+                    bcands,
+                    key=lambda j: (abs(features[j].mz - scan.precursor_mz), j),
+                )
+                bf = features[best]
+                if scan.rt < bf.rt_start_seconds:
+                    bf.rt_start_seconds = scan.rt
+                if scan.rt > bf.rt_end_seconds:
+                    bf.rt_end_seconds = scan.rt
+            else:
+                best = len(features)
+                features.append(
+                    Feature(
+                        mz=scan.precursor_mz,
+                        rt_apex_seconds=scan.rt,
+                        rt_start_seconds=scan.rt,
+                        rt_end_seconds=scan.rt,
+                        peak_height=None,
+                        peak_area=None,
+                        scan_count=0,
+                        apex_noise_threshold=None,
+                        apex_threshold_ratio=None,
+                        polarity=polarity,
+                        intensity=None,
+                        quant_method=config.quant_method,
+                        feature_origin="ms2_seeded",
+                        seed_precursor_mz=scan.precursor_mz,
+                        seed_rt_seconds=scan.rt,
+                        gapfill_status="persistent_bleed",
+                        ms1_quant_status="persistent_bleed",
+                        trace=np.empty((0, 2)) if config.group_ions else None,
+                    )
+                )
+                insort(bleed_seed_index, (scan.precursor_mz, best))
+            assignments[i] = MS2Assignment(best, "seeded")
+            stats["ms2_seeded_scans"] += 1
             continue
+        hits_poor_shape = extraction_polarity is not None and _hits_discarded_span(
+            scan, extraction_polarity, effective, poor_shape_index
+        )
         refined = (
             stats.get("parameter_tuning", {}).get("polarities", {}).get(polarity, {}).get("status")
             == "tuned"
         )
-        tolerance = mass_radius(scan.precursor_mz, effective, "ms2")
         left = bisect_left(seed_index, (scan.precursor_mz - tolerance, -1))
         right = bisect_right(seed_index, (scan.precursor_mz + tolerance, len(features)))
         candidates = [
@@ -306,6 +363,8 @@ def seed_ms2_features(
                     j,
                 ),
             )
+            if hits_poor_shape and best in feat_to_meas:
+                measurements[feat_to_meas[best]].hits_poor_shape = True
         else:
             best = len(features)
             features.append(
@@ -332,7 +391,15 @@ def seed_ms2_features(
                     trace=np.empty((0, 2)) if config.group_ions else None,
                 )
             )
-            measurements.append(_Measurement(best, extraction_polarity, refine=refined))
+            feat_to_meas[best] = len(measurements)
+            measurements.append(
+                _Measurement(
+                    best,
+                    extraction_polarity,
+                    refine=refined,
+                    hits_poor_shape=hits_poor_shape,
+                )
+            )
             insort(seed_index, (scan.precursor_mz, best))
         assignments[i] = MS2Assignment(best, "seeded")
         stats["ms2_seeded_scans"] += 1
@@ -521,9 +588,6 @@ def seed_ms2_features(
                                 stats["ms2_gapfill_peak_retained_values"], int(retained_values)
                             )
                 if fixed_ids:
-                    keep_fixed_trace = (
-                        config.group_ions or effective.peak_shape_guard or use_robust
-                    )
                     for i, value in zip(fixed_ids, fixed_values):
                         measurement = measurements[i]
                         feature = features[measurement.feature_index]
@@ -540,17 +604,13 @@ def seed_ms2_features(
                             if value > (feature.peak_height or 0.0):
                                 feature.peak_height = float(value)
                                 feature.rt_apex_seconds = scan_rt
-                        if keep_fixed_trace:
-                            measurement.trace.append((float(value), scan_rt))
-    pruned_reasons = {}
+                        measurement.trace.append((float(value), scan_rt))
     for measurement in measurements:
         feature = features[measurement.feature_index]
         effective = config_for(feature.polarity, config, configs)
         if measurement.refine:
             finish_refined(measurement)
-            reason = _seeded_prune_reason(feature, measurement, effective)
-            if reason is not None:
-                pruned_reasons[measurement.feature_index] = reason
+            _classify_seeded_ms1_quality(feature, measurement, effective)
             continue
         feature.gapfill_mz_radius_da = _radius(feature.mz, effective)
         trace_arr = None
@@ -569,27 +629,7 @@ def seed_ms2_features(
             if config.group_ions and trace_arr is not None:
                 feature.trace = trace_arr
             _impute_missing_height(feature, measurement, effective)
-            reason = _seeded_prune_reason(feature, measurement, effective, trace_arr)
-            if reason is not None:
-                pruned_reasons[measurement.feature_index] = reason
-    if pruned_reasons:
-        retained = features[:first_feature]
-        remap = {i: i for i in range(first_feature)}
-        for old_idx in range(first_feature, len(features)):
-            if old_idx not in pruned_reasons:
-                remap[old_idx] = len(retained)
-                retained.append(features[old_idx])
-        features[:] = retained
-        assignments = [
-            (
-                MS2Assignment(None, pruned_reasons[a.feature_index])
-                if a.feature_index in pruned_reasons
-                else MS2Assignment(remap[a.feature_index], a.reason)
-                if a.feature_index is not None
-                else a
-            )
-            for a in assignments
-        ]
+            _classify_seeded_ms1_quality(feature, measurement, effective, trace_arr)
     assignments = merge_refined(features, assignments, first_feature, config, configs)
     stats["ms2_seeded_scans"] = sum(
         1 for a in assignments if a.feature_index is not None and a.reason == "seeded"
@@ -600,4 +640,15 @@ def seed_ms2_features(
         sorted(Counter(f.ms1_quant_status for f in features[first_feature:]).items())
     )
     apply_ms2_assignments(features, records, assignments, config, stats)
+    # Anchor folded persistent_bleed features' RT apex to their selected best MS2 scan.
+    if bleed_seed_index:
+        rec_by_sidx = {r.spectrum_index: r for r in records}
+        for feature in features[first_feature:]:
+            if (
+                feature.ms1_quant_status == "persistent_bleed"
+                and feature.best_ms2_spectrum_index is not None
+            ):
+                best_rec = rec_by_sidx.get(feature.best_ms2_spectrum_index)
+                if best_rec is not None and best_rec.rt is not None:
+                    feature.rt_apex_seconds = float(best_rec.rt)
     return assignments

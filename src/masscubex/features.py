@@ -426,7 +426,7 @@ class Feature:
     ms2_count: int = field(default=0, metadata={"tsv": False})
     ms2_scan_numbers: tuple = ()
     ms2_native_ids: tuple = field(default=(), metadata={"tsv": False})
-    ms2_spectrum_indices: tuple = field(default=(), metadata={"tsv": False})
+    ms2_spectrum_indices: tuple = ()
     best_ms2_scan_number: int | None = None
     best_ms2_native_id: str | None = field(default=None, metadata={"tsv": False})
     best_ms2_spectrum_index: int | None = None
@@ -436,6 +436,7 @@ class Feature:
     best_ms2_selection_method: str | None = field(default=None, metadata={"tsv": False})
     best_ms2_score: float | None = field(default=None, metadata={"tsv": False})
     best_ms2_fragment_intensity: float | None = None
+    best_ms2_precursor_purity: float | None = None
     best_ms2_precursor_intensity: float | None = field(default=None, metadata={"tsv": False})
     best_ms2_precursor_intensity_source: str | None = field(default=None, metadata={"tsv": False})
     adduct: str | None = None
